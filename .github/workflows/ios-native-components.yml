@@ -1,4 +1,4 @@
-name: F1-06-iOS v0.10.0 - Local ELF instruction analysis
+name: F1-06-iOS v0.11.0 - Game-specific ELF analysis
 on:
   workflow_dispatch:
     inputs:
@@ -406,22 +406,64 @@ jobs:
               }
               unsigned char digest[CC_SHA256_DIGEST_LENGTH]; CC_SHA256_Final(digest,&ctx);
               NSMutableString *sha=[NSMutableString string]; for(unsigned char v:digest) [sha appendFormat:@"%02x",(unsigned)v];
-              uint64_t histogram[64]={}, words=0;
-              NSMutableString *analysis=[NSMutableString stringWithFormat:@"F1-06 ELF analysis v0.10.0\nSHA-256: %@\nEntry: 0x%08x\n",sha,entry];
+              BOOL hashMatch=[sha isEqualToString:@"9504a9fa65bfe927c3a2365b6e873a9bca54280544c873cc924c8fe8fe5bb97a"];
+              uint64_t histogram[64]={}, special[64]={}, words=0, candidates=0, leafCandidates=0;
+              uint64_t mmi=0,cop2=0,quad=0;
+              auto simple=[](uint32_t w)->bool {
+                  unsigned op=w>>26, f=w&63;
+                  if(op==0) return f==0 || f==2 || f==3 || f==0x21 || f==0x23 || f==0x24 || f==0x25 || f==0x26 || f==0x27 || f==0x2a || f==0x2b;
+                  return op==9 || (op>=10 && op<=15);
+              };
+              NSMutableString *details=[NSMutableString string];
+              NSMutableString *analysis=[NSMutableString stringWithFormat:@"F1-06 ELF analysis v0.11.0\nSHA-256: %@\nEntry: 0x%08x\n",sha,entry];
               for(unsigned i=0;i<count;++i) {
                   size_t p=size_t(i)*phsize;
                   if(u32(ph,p)!=1 || !(u32(ph,p+24)&1)) continue;
                   uint32_t pos=u32(ph,p+4),va=u32(ph,p+8),fs=u32(ph,p+16);
                   [analysis appendFormat:@"Executable segment VA=0x%08x offset=%u bytes=%u\n",va,pos,fs];
+                  if(uint64_t(entry)>=va && uint64_t(entry)-va<fs && ((entry-va)&3)==0) {
+                      uint64_t delta=uint64_t(entry)-va;
+                      size_t n=size_t(std::min<uint64_t>(64,(uint64_t(fs)-delta)&~uint64_t(3)));
+                      Bytes head=r.read(e.off+pos+delta,n);
+                      [details appendString:@"Entry point classification (not a control-flow trace):\n"];
+                      for(size_t k=0;k<n;k+=4) {
+                          uint32_t w=u32(head,k); unsigned op=w>>26;
+                          const char *kind=op==0?"SPECIAL":op==0x1c?"MMI":op==0x12?"COP2":op==0x11?"COP1":op==0x1e?"LQ":op==0x1f?"SQ":op==3?"JAL":op==2?"J":op==9?"ADDIU":op==0xf?"LUI":op==0x23?"LW":op==0x2b?"SW":"other";
+                          [details appendFormat:@"PC 0x%08x: %s op=0x%02x rs=%u rt=%u rd=%u funct=0x%02x\n",uint32_t(entry+k),kind,op,(w>>21)&31,(w>>16)&31,(w>>11)&31,w&63];
+                      }
+                  }
+                  unsigned simpleRun=0; bool pendingReturn=false; unsigned beforeReturn=0;
                   for(uint64_t j=0;j+4<=fs;) {
                       size_t n=size_t(std::min<uint64_t>(65536,(uint64_t(fs)-j)&~uint64_t(3)));
                       Bytes chunk=r.read(e.off+pos+j,n);
-                      for(size_t k=0;k<n;k+=4) { ++histogram[u32(chunk,k)>>26]; ++words; }
+                      for(size_t k=0;k<n;k+=4) {
+                          uint32_t w=u32(chunk,k); unsigned op=w>>26;
+                          ++histogram[op]; ++words;
+                          if(op==0) ++special[w&63];
+                          if(op==0x1c) ++mmi;
+                          if(op==0x12) ++cop2;
+                          if(op==0x1e || op==0x1f) ++quad;
+                          if(pendingReturn) {
+                              if(simple(w) && beforeReturn>=1 && beforeReturn<=8) {
+                                  ++leafCandidates;
+                                  if(leafCandidates<=32) [details appendFormat:@"Register-only suffix candidate VA=0x%08x words=%u (not verified function)\n",uint32_t(uint64_t(va)+j+k-4*(beforeReturn+1)),beforeReturn+2];
+                              }
+                              pendingReturn=false; simpleRun=0;
+                          }
+                          if(w==0x03e00008u) { ++candidates; pendingReturn=true; beforeReturn=simpleRun; simpleRun=0; }
+                          else if(simple(w)) { if(simpleRun<9) ++simpleRun; }
+                          else simpleRun=0;
+                      }
                       j+=n;
                   }
               }
               [analysis appendFormat:@"Executable segment words: %llu\nPrimary opcode histogram (includes possible embedded data):\n",(unsigned long long)words];
               for(unsigned i=0;i<64;++i) if(histogram[i]) [analysis appendFormat:@"0x%02x: %llu\n",i,(unsigned long long)histogram[i]];
+              [analysis appendFormat:@"Hash matches supplied PAL fingerprint: %@\nMMI words: %llu\nCOP2 words: %llu\nLQ/SQ words: %llu\nJR RA patterns: %llu\nRegister-only suffix candidates: %llu\n",hashMatch?@"YES":@"NO",(unsigned long long)mmi,(unsigned long long)cop2,(unsigned long long)quad,(unsigned long long)candidates,(unsigned long long)leafCandidates];
+              [analysis appendString:@"SPECIAL function histogram:\n"];
+              for(unsigned i=0;i<64;++i) if(special[i]) [analysis appendFormat:@"0x%02x: %llu\n",i,(unsigned long long)special[i]];
+              [analysis appendString:details];
+              [analysis appendString:@"Candidates are heuristic, may be data or partial functions; no game code executed.\n"];
               NSURL *docs=[NSFileManager.defaultManager URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask].firstObject;
               NSURL *report=[[docs URLByAppendingPathComponent:@"Logs" isDirectory:YES] URLByAppendingPathComponent:@"ELF-analysis.txt"];
               NSError *writeError=nil;
@@ -429,7 +471,7 @@ jobs:
               NSString *reportStatus=saved ? @"PASS Analysis saved: Logs/ELF-analysis.txt" : [NSString stringWithFormat:@"FAIL Report save: %@",writeError.localizedDescription ?: @"No documents directory"];
               NSString *identity=named ? @"PAL serial candidate: SCES-53950" : @"ELF valid; expected PAL filename not found";
               NSString *mode=disc ? @"ISO9660 / SYSTEM.CNF BOOT2 matched" : @"Standalone ELF (disc assets not validated)";
-              return [NSString stringWithFormat:@"PASS %@\n%@\nPASS MIPS ELF32 headers\nEntry: 0x%08x\nELF: %llu bytes\nSHA-256: %@\nExact build hash not yet verified. Not bootable until AOT recompilation.\n%@\nAnalyzed words: %llu",mode,identity,entry,(unsigned long long)e.len,sha,reportStatus,(unsigned long long)words];
+              return [NSString stringWithFormat:@"PASS %@\n%@\nPASS MIPS ELF32 headers\nEntry: 0x%08x\nELF: %llu bytes\nSHA-256: %@\n %@\nNot bootable until AOT recompilation.\n%@\nAnalyzed words: %llu\nCandidate suffixes: %llu",mode,identity,entry,(unsigned long long)e.len,sha,hashMatch?@"PASS Supplied PAL fingerprint matched":@"FAIL Supplied PAL fingerprint mismatch",reportStatus,(unsigned long long)words,(unsigned long long)leafCandidates];
           }
           static NSString *inspect(NSURL *url) {
               Reader r(url);
@@ -606,7 +648,7 @@ jobs:
               title.numberOfLines = 0;
               [stack addArrangedSubview:title];
               UILabel *sub = [[UILabel alloc] init];
-              sub.text = @"v0.10.0  •  AOT / LOCAL ELF ANALYSIS";
+              sub.text = @"v0.11.0  •  AOT / GAME-SPECIFIC ANALYSIS";
               sub.textColor = UIColor.systemTealColor;
               sub.font = [UIFont monospacedSystemFontOfSize:13 weight:UIFontWeightSemibold];
               sub.numberOfLines = 0;
@@ -832,7 +874,7 @@ jobs:
           info = dict(CFBundleDevelopmentRegion='en', CFBundleDisplayName='F1-06 Probe',
               CFBundleExecutable='F106Probe', CFBundleIdentifier='com.f106ios.runtimeprobe',
               CFBundleInfoDictionaryVersion='6.0', CFBundleName='F106Probe', CFBundlePackageType='APPL',
-              CFBundleShortVersionString='0.10.0', CFBundleVersion='7', MinimumOSVersion='16.0',
+              CFBundleShortVersionString='0.11.0', CFBundleVersion='8', MinimumOSVersion='16.0',
               CFBundleSupportedPlatforms=['iPhoneOS'], LSRequiresIPhoneOS=True, UIDeviceFamily=[1,2],
               UIFileSharingEnabled=True, LSSupportsOpeningDocumentsInPlace=True,
               UILaunchScreen={}, UISupportedInterfaceOrientations=['UIInterfaceOrientationPortrait','UIInterfaceOrientationLandscapeLeft','UIInterfaceOrientationLandscapeRight'],
@@ -851,14 +893,14 @@ jobs:
           grep -F 'GSMem::ReadCT32' ios-report/probe-symbols.txt
           grep -F 'probe_return_42_0x100000' ios-report/probe-symbols.txt
           grep -F 'RunSyntheticAot' ios-report/probe-symbols.txt
-          (cd probe-build && zip -q -r ../F1-06-iOS-v0.10.0-Probe-unsigned.ipa Payload)
-          unzip -t F1-06-iOS-v0.10.0-Probe-unsigned.ipa
+          (cd probe-build && zip -q -r ../F1-06-iOS-v0.11.0-Probe-unsigned.ipa Payload)
+          unzip -t F1-06-iOS-v0.11.0-Probe-unsigned.ipa
       - name: Upload unsigned native probe IPA
         if: ${{ steps.probe.outcome == 'success' }}
         uses: actions/upload-artifact@v4
         with:
-          name: F1-06-iOS-v0.10.0-Probe-unsigned
-          path: F1-06-iOS-v0.10.0-Probe-unsigned.ipa
+          name: F1-06-iOS-v0.11.0-Probe-unsigned
+          path: F1-06-iOS-v0.11.0-Probe-unsigned.ipa
           if-no-files-found: error
       - name: Summarize component results
         if: always()
@@ -885,7 +927,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: F1-06-iOS-v0.10.0-components
+          name: F1-06-iOS-v0.11.0-components
           path: ios-report/
           if-no-files-found: warn
       - name: Enforce component results
