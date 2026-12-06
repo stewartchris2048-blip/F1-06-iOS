@@ -1,4 +1,4 @@
-name: F1-06-iOS v0.4.3 - iPhone SDK runtime compilation
+name: F1-06-iOS v0.5.0 - Native component probe IPA
 on:
   workflow_dispatch:
     inputs:
@@ -211,6 +211,155 @@ jobs:
           xcrun otool -l build-ios-runtime/ps2xRuntime/libps2_runtime.a > ios-report/ios-runtime-load-commands.txt
           grep -A4 LC_BUILD_VERSION ios-report/ios-runtime-load-commands.txt | head -n 20 || true
           cp build-ios-runtime/ps2xRuntime/libps2_runtime.a ios-report/
+      - name: Link and package native component probe IPA
+        id: probe
+        if: ${{ steps.iosruntime.outcome == 'success' }}
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          mkdir -p probe-build/Payload/F106Probe.app
+          cat > probe-build/probe.mm <<'OBJC'
+          #import <UIKit/UIKit.h>
+          #import <Metal/Metal.h>
+          #include "ps2x/iop/ps2_path.h"
+          #include "emulator/core/iop_memory.h"
+          #include "ps2_audio_sistema.h"
+          #include <exception>
+          
+          static NSString *RunChecks() {
+              @autoreleasepool {
+                  NSMutableArray<NSString *> *lines = [NSMutableArray array];
+                  try {
+                      using namespace ps2x::iop;
+                      const auto path = parsePs2Path("cdrom0:\\TEST.BIN;1");
+                      const bool pathOK = path.device == Ps2PathDevice::Cdrom && path.path == "TEST.BIN";
+                      [lines addObject:pathOK ? @"PASS  PS2 disc path parser" : @"FAIL  PS2 disc path parser"];
+                      detail::IopMemory ram;
+                      ram.write32(0x1000u, 0x12345678u);
+                      const bool memoryOK = ram.read32(0x1000u) == 0x12345678u && ram.read8(0x1000u) == 0x78u;
+                      [lines addObject:memoryOK ? @"PASS  Original IOP RAM read/write" : @"FAIL  Original IOP RAM read/write"];
+                      ram.reset();
+                      [lines addObject:ram.read32(0x1000u) == 0 ? @"PASS  IOP memory reset" : @"FAIL  IOP memory reset"];
+                      const auto order = ps2x::audio::backendOrder(nullptr, false);
+                      [lines addObject:order.valid && order.order.size() == 1 && order.order[0].empty() ? @"PASS  Core runtime audio selection logic" : @"FAIL  Core runtime audio selection logic"];
+                  } catch (const std::exception &e) {
+                      [lines addObject:[NSString stringWithFormat:@"FAIL  C++ exception: %s", e.what()]];
+                  } catch (...) {
+                      [lines addObject:@"FAIL  Unknown C++ exception"];
+                  }
+                  id<MTLDevice> gpu = MTLCreateSystemDefaultDevice();
+                  [lines addObject:gpu ? [NSString stringWithFormat:@"PASS  Metal device: %@", gpu.name] : @"FAIL  Metal device unavailable"];
+                  [lines addObject:@"\nNot yet tested: game boot, graphics rendering, audio output, controls."];
+                  return [lines componentsJoinedByString:@"\n\n"];
+              }
+          }
+          @interface ProbeController : UIViewController
+          @end
+          @implementation ProbeController
+          - (void)viewDidLoad {
+              [super viewDidLoad];
+              self.view.backgroundColor = [UIColor colorWithRed:0.045 green:0.06 blue:0.09 alpha:1];
+              UIScrollView *scroll = [[UIScrollView alloc] init];
+              scroll.translatesAutoresizingMaskIntoConstraints = NO;
+              [self.view addSubview:scroll];
+              UIStackView *stack = [[UIStackView alloc] init];
+              stack.axis = UILayoutConstraintAxisVertical;
+              stack.spacing = 18;
+              stack.translatesAutoresizingMaskIntoConstraints = NO;
+              [scroll addSubview:stack];
+              UILabel *title = [[UILabel alloc] init];
+              title.text = @"F1-06 / iOS";
+              title.font = [UIFont boldSystemFontOfSize:34];
+              title.textColor = UIColor.whiteColor;
+              title.numberOfLines = 0;
+              [stack addArrangedSubview:title];
+              UILabel *sub = [[UILabel alloc] init];
+              sub.text = @"v0.5.0  •  NATIVE RUNTIME PROBE";
+              sub.textColor = UIColor.systemTealColor;
+              sub.font = [UIFont monospacedSystemFontOfSize:13 weight:UIFontWeightSemibold];
+              sub.numberOfLines = 0;
+              [stack addArrangedSubview:sub];
+              UILabel *result = [[UILabel alloc] init];
+              result.text = RunChecks();
+              result.font = [UIFont monospacedSystemFontOfSize:15 weight:UIFontWeightRegular];
+              result.textColor = UIColor.whiteColor;
+              result.numberOfLines = 0;
+              result.accessibilityLabel = result.text;
+              [stack addArrangedSubview:result];
+              UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
+              [NSLayoutConstraint activateConstraints:@[
+                  [scroll.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor],
+                  [scroll.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor],
+                  [scroll.topAnchor constraintEqualToAnchor:safe.topAnchor],
+                  [scroll.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor],
+                  [stack.leadingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.leadingAnchor constant:24],
+                  [stack.trailingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.trailingAnchor constant:-24],
+                  [stack.topAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.topAnchor constant:30],
+                  [stack.bottomAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.bottomAnchor constant:-30],
+                  [stack.widthAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.widthAnchor constant:-48]
+              ]];
+          }
+          @end
+          @interface ProbeSceneDelegate : UIResponder <UIWindowSceneDelegate>
+          @property(nonatomic,strong) UIWindow *window;
+          @end
+          @implementation ProbeSceneDelegate
+          - (void)scene:(UIScene *)scene willConnectToSession:(UISceneSession *)session options:(UISceneConnectionOptions *)options {
+              if (![scene isKindOfClass:UIWindowScene.class]) return;
+              self.window = [[UIWindow alloc] initWithWindowScene:(UIWindowScene *)scene];
+              self.window.rootViewController = [[ProbeController alloc] init];
+              [self.window makeKeyAndVisible];
+          }
+          @end
+          @interface ProbeDelegate : UIResponder <UIApplicationDelegate>
+          @end
+          @implementation ProbeDelegate
+          @end
+          int main(int argc, char *argv[]) {
+              @autoreleasepool {
+                  return UIApplicationMain(argc, argv, nil, NSStringFromClass(ProbeDelegate.class));
+              }
+          }
+          OBJC
+          sdk=$(xcrun --sdk iphoneos --show-sdk-path)
+          root="$PWD/third_party/PS2Recomp"
+          xcrun --sdk iphoneos clang++ -arch arm64 -isysroot "$sdk" -miphoneos-version-min=16.0 \
+            -std=c++20 -fobjc-arc -O2 -I"$root/ps2xIOP/include" -I"$root/ps2xIOP/src" \
+            -I"$root/ps2xRuntime/include" -c probe-build/probe.mm -o probe-build/probe.o
+          app=probe-build/Payload/F106Probe.app
+          xcrun --sdk iphoneos clang++ -arch arm64 -isysroot "$sdk" -miphoneos-version-min=16.0 \
+            probe-build/probe.o build-ios-runtime/ps2xRuntime/libps2_runtime.a build-ios-iop/libps2_iop.a \
+            -framework UIKit -framework Foundation -framework Metal -framework CoreGraphics \
+            -Wl,-map,ios-report/probe-link-map.txt -o "$app/F106Probe" 2>&1 | tee ios-report/probe-link.log
+          python3 - <<'PY'
+          import plistlib
+          from pathlib import Path
+          info = dict(CFBundleDevelopmentRegion='en', CFBundleDisplayName='F1-06 Probe',
+              CFBundleExecutable='F106Probe', CFBundleIdentifier='com.f106ios.runtimeprobe',
+              CFBundleInfoDictionaryVersion='6.0', CFBundleName='F106Probe', CFBundlePackageType='APPL',
+              CFBundleShortVersionString='0.5.0', CFBundleVersion='1', MinimumOSVersion='16.0',
+              CFBundleSupportedPlatforms=['iPhoneOS'], LSRequiresIPhoneOS=True, UIDeviceFamily=[1,2],
+              UILaunchScreen={}, UISupportedInterfaceOrientations=['UIInterfaceOrientationPortrait','UIInterfaceOrientationLandscapeLeft','UIInterfaceOrientationLandscapeRight'],
+              UIApplicationSceneManifest=dict(UIApplicationSupportsMultipleScenes=False,
+                  UISceneConfigurations={'UIWindowSceneSessionRoleApplication':[dict(UISceneConfigurationName='Default Configuration', UISceneDelegateClassName='ProbeSceneDelegate')]}))
+          Path('probe-build/Payload/F106Probe.app/Info.plist').write_bytes(plistlib.dumps(info))
+          PY
+          plutil -lint "$app/Info.plist"
+          xcrun lipo "$app/F106Probe" -verify_arch arm64
+          xcrun vtool -show-build "$app/F106Probe" | tee ios-report/probe-platform.txt
+          grep -E 'platform IOS$' ios-report/probe-platform.txt
+          xcrun nm "$app/F106Probe" | c++filt > ios-report/probe-symbols.txt
+          grep -F 'IopMemory::read32' ios-report/probe-symbols.txt
+          grep -F 'ps2x::audio::backendOrder' ios-report/probe-symbols.txt
+          (cd probe-build && zip -q -r ../F1-06-iOS-v0.5.0-Probe-unsigned.ipa Payload)
+          unzip -t F1-06-iOS-v0.5.0-Probe-unsigned.ipa
+      - name: Upload unsigned native probe IPA
+        if: ${{ steps.probe.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: F1-06-iOS-v0.5.0-Probe-unsigned
+          path: F1-06-iOS-v0.5.0-Probe-unsigned.ipa
+          if-no-files-found: error
       - name: Summarize component results
         if: always()
         env:
@@ -218,6 +367,7 @@ jobs:
           RECOMP: ${{ steps.recompiler.outcome }}
           RUNTIME: ${{ steps.runtime.outcome }}
           IOS_RUNTIME: ${{ steps.iosruntime.outcome }}
+          PROBE: ${{ steps.probe.outcome }}
         run: |
           mkdir -p ios-report
           {
@@ -225,13 +375,14 @@ jobs:
             echo "Host static recompiler: $RECOMP"
             echo "macOS ARM64 core runtime: $RUNTIME"
             echo "iPhone SDK runtime archive (compile only): $IOS_RUNTIME"
-            echo "No game ELF, generated game code, playable IPA or gameplay tested."
+            echo "Unsigned component probe IPA: $PROBE"
+            echo "No game ELF, generated game code, full runtime link or gameplay tested."
           } | tee ios-report/result.txt | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Upload component reports
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: F1-06-iOS-v0.4.3-components
+          name: F1-06-iOS-v0.5.0-components
           path: ios-report/
           if-no-files-found: warn
       - name: Enforce component results
@@ -241,8 +392,10 @@ jobs:
           RECOMP: ${{ steps.recompiler.outcome }}
           RUNTIME: ${{ steps.runtime.outcome }}
           IOS_RUNTIME: ${{ steps.iosruntime.outcome }}
+          PROBE: ${{ steps.probe.outcome }}
         run: |
           test "$IOP" = success
           test "$RECOMP" = success
           test "$RUNTIME" = success || test "$RUNTIME" = skipped
           test "$IOS_RUNTIME" = success || { test "$RUNTIME" = skipped && test "$IOS_RUNTIME" = skipped; }
+          test "$PROBE" = success || { test "$IOS_RUNTIME" = skipped && test "$PROBE" = skipped; }
