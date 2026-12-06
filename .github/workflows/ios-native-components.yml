@@ -1,4 +1,4 @@
-name: F1-06-iOS v0.14.0 - EE startup and compiler caching
+name: F1-06-iOS v0.15.0 - Expanded EE startup and dependency caching
 on:
   workflow_dispatch:
     inputs:
@@ -39,6 +39,14 @@ jobs:
           key: f106-ccache-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.cacheconfig.outputs.toolchain }}-${{ hashFiles('parches/*.patch') }}-${{ github.sha }}
           restore-keys: |
             f106-ccache-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.cacheconfig.outputs.toolchain }}-${{ hashFiles('parches/*.patch') }}-
+      - name: Restore CMake dependency sources
+        uses: actions/cache@v4
+        with:
+          path: |
+            build-host-recomp/_deps/*-src
+            build-host-runtime/_deps/*-src
+            build-ios-runtime/_deps/*-src
+          key: f106-deps-v1-${{ runner.os }}-${{ runner.arch }}-2c5fbb9389e11dd95693385969490c9e8e6f57b4-${{ hashFiles('parches/*.patch') }}
       - name: Prepare patched PS2Recomp
         run: |
           set -euo pipefail
@@ -509,25 +517,91 @@ jobs:
                   for(unsigned i=0;i<32;++i) f[i]=0xffffffffu;
                   uint64_t hi[2]={1,1},lo[2]={1,1};
                   uint32_t pc=entry,executed=0,stopWord=0;
-                  // Bounded reference interpreter for startup; no JIT, no hardware access.
-                  // Stop at the first unsupported instruction (including branches).
-                  for(unsigned step=0;step<4096 && pc<=ramSize-4 && !(pc&3);++step) {
-                      uint32_t w=u32(ee,pc); unsigned op=w>>26,rs=(w>>21)&31,rt=(w>>16)&31,rd=(w>>11)&31,sa=(w>>6)&31,fn=w&63;
+                  bool delay=false, prefixOK=false;
+                  uint32_t target=0;
+                  NSMutableString *trace=[NSMutableString string];
+                  NSString *reason=@"instruction budget";
+                  auto sx=[](uint32_t v)->uint64_t { return uint64_t(int64_t(int32_t(v))); };
+                  auto put=[&](unsigned r,uint64_t v){ if(r) g[r].lo=v; };
+                  for(unsigned step=0;step<100000;++step) {
+                      if(pc>ramSize-4 || (pc&3)) { reason=@"PC outside aligned EE RAM"; break; }
+                      uint32_t w=u32(ee,pc), op=w>>26,rs=(w>>21)&31,rt=(w>>16)&31,rd=(w>>11)&31,sa=(w>>6)&31,fn=w&63;
                       stopWord=w;
-                      if(op==0x1c && fn==0x28 && sa==16) {
-                          if(rd) g[rd]={g[rs].lo|g[rt].lo,g[rs].hi|g[rt].hi};
-                      } else if((op==0 || op==0x1c) && (fn==0x11 || fn==0x13) && (w&0x001fffc0u)==0) {
-                          unsigned bank=op==0x1c?1:0;
-                          if(fn==0x11) hi[bank]=g[rs].lo; else lo[bank]=g[rs].lo;
-                      } else if(op==0x11 && rs==4 && (w&0x7ffu)==0) {
-                          f[rd]=uint32_t(g[rt].lo);
-                      } else if(w==0) {
-                      } else break;
-                      g[0]={0,0}; pc+=4; ++executed;
+                      if(step<96) [trace appendFormat:@"0x%08x: 0x%08x%@\n",pc,w,delay?@" [delay]":@""];
+                      bool branch=false,taken=false,likely=false,link=false;
+                      uint32_t dest=pc+4+uint32_t(int32_t(int16_t(w))*4);
+                      if(op==2 || op==3) { branch=taken=true; link=op==3; dest=((pc+4)&0xf0000000u)|((w&0x03ffffffu)<<2); }
+                      else if(op==0 && (fn==8 || fn==9)) { branch=taken=true; link=fn==9; dest=uint32_t(g[rs].lo); }
+                      else if(op==1 && (rt==0 || rt==1 || rt==2 || rt==3 || rt==16 || rt==17 || rt==18 || rt==19)) {
+                          branch=true; taken=(rt&1)?int64_t(g[rs].lo)>=0:int64_t(g[rs].lo)<0; likely=(rt&2)!=0; link=(rt&16)!=0;
+                      } else if((op>=4 && op<=7)||(op>=20 && op<=23)) {
+                          branch=true; likely=op>=20;
+                          switch(op&15) { case 4:taken=g[rs].lo==g[rt].lo;break;case 5:taken=g[rs].lo!=g[rt].lo;break;case 6:taken=int64_t(g[rs].lo)<=0;break;case 7:taken=int64_t(g[rs].lo)>0;break; }
+                      }
+                      if(branch) {
+                          if(delay) {reason=@"branch in delay slot";break;}
+                          if(link) put(op==0?rd:31,sx(pc+8));
+                          if(likely && !taken) {pc+=8;++executed;continue;}
+                          target=taken?dest:pc+8;delay=true;pc+=4;++executed;continue;
+                      }
+                      uint64_t x=g[rs].lo,y=g[rt].lo; uint32_t imm=uint32_t(int32_t(int16_t(w)));
+                      bool ok=true;
+                      if(op==0x1c && fn==0x28 && sa==16) {if(rd) g[rd]={x|y,g[rs].hi|g[rt].hi};}
+                      else if((op==0 || op==0x1c) && (fn==0x11 || fn==0x13) && (w&0x001fffc0u)==0) {
+                          unsigned bank=op==0x1c?1:0;if(fn==0x11) hi[bank]=x;else lo[bank]=x;
+                      } else if(op==0x11 && rs==4 && (w&0x7ffu)==0) f[rd]=uint32_t(y);
+                      else if(op==0x11 && rs==0 && (w&0x7ffu)==0) put(rt,sx(f[rd]));
+                      else if(op==0) {
+                          switch(fn) {
+                          case 0:put(rd,sx(uint32_t(y)<<sa));break;
+                          case 2:put(rd,sx(uint32_t(y)>>sa));break;
+                          case 3:put(rd,sx(uint32_t(int32_t(y)>>sa)));break;
+                          case 4:put(rd,sx(uint32_t(y)<<(x&31)));break;
+                          case 6:put(rd,sx(uint32_t(y)>>(x&31)));break;
+                          case 7:put(rd,sx(uint32_t(int32_t(y)>>(x&31))));break;
+                          case 0x10:put(rd,hi[0]);break;case 0x12:put(rd,lo[0]);break;
+                          case 0x21:put(rd,sx(uint32_t(x)+uint32_t(y)));break;
+                          case 0x23:put(rd,sx(uint32_t(x)-uint32_t(y)));break;
+                          case 0x24:put(rd,x&y);break;case 0x25:put(rd,x|y);break;case 0x26:put(rd,x^y);break;case 0x27:put(rd,~(x|y));break;
+                          case 0x2a:put(rd,int64_t(x)<int64_t(y));break;case 0x2b:put(rd,x<y);break;
+                          case 0x2d:put(rd,x+y);break;case 0x2f:put(rd,x-y);break;
+                          case 0x38:put(rd,y<<sa);break;case 0x3a:put(rd,y>>sa);break;case 0x3b:put(rd,uint64_t(int64_t(y)>>sa));break;
+                          case 0x3c:put(rd,y<<(sa+32));break;case 0x3e:put(rd,y>>(sa+32));break;case 0x3f:put(rd,uint64_t(int64_t(y)>>(sa+32)));break;
+                          default:ok=false;break;
+                          }
+                      } else if(op==9) put(rt,sx(uint32_t(x)+imm));
+                      else if(op==0x19) put(rt,x+uint64_t(int64_t(int16_t(w))));
+                      else if(op==10) put(rt,int64_t(x)<int64_t(int16_t(w)));
+                      else if(op==11) put(rt,x<uint64_t(int64_t(int16_t(w))));
+                      else if(op==12) put(rt,x&(w&65535));
+                      else if(op==13) put(rt,x|(w&65535));
+                      else if(op==14) put(rt,x^(w&65535));
+                      else if(op==15) put(rt,sx((w&65535)<<16));
+                      else if(op==0x20 || op==0x21 || op==0x23 || op==0x24 || op==0x25 || op==0x27 || op==0x28 || op==0x29 || op==0x2b || op==0x37 || op==0x3f || op==0x31 || op==0x39) {
+                          uint32_t addr=uint32_t(x)+imm;
+                          unsigned n=(op==0x20||op==0x24||op==0x28)?1:(op==0x21||op==0x25||op==0x29)?2:(op==0x37||op==0x3f)?8:4;
+                          if(addr>ramSize-n || (addr&(n-1))) {reason=@"memory outside aligned EE RAM";break;}
+                          bool store=op==0x28||op==0x29||op==0x2b||op==0x3f||op==0x39;
+                          if(store) {uint64_t value=op==0x39?f[rt]:y;for(unsigned i=0;i<n;++i) ee[addr+i]=uint8_t(value>>(8*i));}
+                          else {uint64_t v=0;for(unsigned i=0;i<n;++i)v|=uint64_t(ee[addr+i])<<(8*i);
+                              if(op==0x31) f[rt]=uint32_t(v);
+                              else if(op==0x20) put(rt,uint64_t(int64_t(int8_t(v))));
+                              else if(op==0x21) put(rt,uint64_t(int64_t(int16_t(v))));
+                              else if(op==0x23) put(rt,sx(uint32_t(v)));else put(rt,v);
+                          }
+                      } else ok=false;
+                      if(!ok) {reason=@"unsupported instruction";break;}
+                      g[0]={0,0};++executed;
+                      if(executed==33) {
+                          prefixOK=hi[0]==0 && hi[1]==0 && lo[0]==0 && lo[1]==0;
+                          for(unsigned i=1;i<32;++i) if(i!=26 && i!=27 && (g[i].lo||g[i].hi)) prefixOK=false;
+                      }
+                      if(delay) {pc=target;delay=false;} else pc+=4;
                   }
-                  bool initOK=executed>=29;
-                  for(unsigned i=1;i<32;++i) if(i!=26 && i!=27 && (g[i].lo || g[i].hi)) initOK=false;
-                  startupResult=[NSString stringWithFormat:@"%@ EE startup prefix (interpreted)\nRAM: 32 MiB / %u segments\nExecuted: %u\nStop PC: 0x%08x word=0x%08x\nHI/LO banks: %llu/%llu/%llu/%llu",initOK?@"PASS":@"FAIL",loaded,executed,pc,stopWord,(unsigned long long)hi[0],(unsigned long long)lo[0],(unsigned long long)hi[1],(unsigned long long)lo[1]];
+                  startupResult=[NSString stringWithFormat:@"%@ EE startup prefix (interpreted)\nRAM: 32 MiB / %u segments\nExecuted: %u\nStop PC: 0x%08x word=0x%08x\nStop reason: %@\nPending delay slot: %@\nHI/LO banks: %llu/%llu/%llu/%llu",prefixOK?@"PASS":@"FAIL",loaded,executed,pc,stopWord,reason,delay?@"YES":@"NO",(unsigned long long)hi[0],(unsigned long long)lo[0],(unsigned long long)hi[1],(unsigned long long)lo[1]];
+                  [startupResult length];
+                  // Trace is written only to the report, not the diagnostic label.
+                  startupResult=[startupResult stringByAppendingFormat:@"\nTrace (first 96 fetches):\n%@",trace];
               }
               uint64_t histogram[64]={}, special[64]={}, words=0, candidates=0, leafCandidates=0;
               uint64_t mmi=0,cop2=0,quad=0;
@@ -537,7 +611,7 @@ jobs:
                   return op==9 || (op>=10 && op<=15);
               };
               NSMutableString *details=[NSMutableString string];
-              NSMutableString *analysis=[NSMutableString stringWithFormat:@"F1-06 ELF analysis v0.14.0\nSHA-256: %@\nEntry: 0x%08x\n",sha,entry];
+              NSMutableString *analysis=[NSMutableString stringWithFormat:@"F1-06 ELF analysis v0.15.0\nSHA-256: %@\nEntry: 0x%08x\n",sha,entry];
               for(unsigned i=0;i<count;++i) {
                   size_t p=size_t(i)*phsize;
                   if(u32(ph,p)!=1 || !(u32(ph,p+24)&1)) continue;
@@ -593,7 +667,7 @@ jobs:
               [analysis appendFormat:@"Hash matches supplied PAL fingerprint: %@\nMMI words: %llu\nCOP2 words: %llu\nLQ/SQ words: %llu\nJR RA patterns: %llu\nRegister-only suffix candidates: %llu\n",hashMatch?@"YES":@"NO",(unsigned long long)mmi,(unsigned long long)cop2,(unsigned long long)quad,(unsigned long long)candidates,(unsigned long long)leafCandidates];
               [analysis appendString:@"SPECIAL function histogram:\n"];
               for(unsigned i=0;i<64;++i) if(special[i]) [analysis appendFormat:@"0x%02x: %llu\n",i,(unsigned long long)special[i]];
-              [analysis appendFormat:@"%@\n%@\n",blockResult,startupResult];
+              [analysis appendFormat:@"%@\n%@\n",blockResult,[[startupResult componentsSeparatedByString:@"\nTrace (first 96 fetches):"] firstObject]];
               [analysis appendString:details];
               [analysis appendString:@"Candidates are heuristic; native test covers only the verified three-word suffix in an isolated scalar context. Full game boot not tested.\n"];
               NSURL *docs=[NSFileManager.defaultManager URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask].firstObject;
@@ -780,7 +854,7 @@ jobs:
               title.numberOfLines = 0;
               [stack addArrangedSubview:title];
               UILabel *sub = [[UILabel alloc] init];
-              sub.text = @"v0.14.0  •  AOT / EE STARTUP";
+              sub.text = @"v0.15.0  •  AOT / EXPANDED EE STARTUP";
               sub.textColor = UIColor.systemTealColor;
               sub.font = [UIFont monospacedSystemFontOfSize:13 weight:UIFontWeightSemibold];
               sub.numberOfLines = 0;
@@ -1006,7 +1080,7 @@ jobs:
           info = dict(CFBundleDevelopmentRegion='en', CFBundleDisplayName='F1-06 Probe',
               CFBundleExecutable='F106Probe', CFBundleIdentifier='com.f106ios.runtimeprobe',
               CFBundleInfoDictionaryVersion='6.0', CFBundleName='F106Probe', CFBundlePackageType='APPL',
-              CFBundleShortVersionString='0.14.0', CFBundleVersion='11', MinimumOSVersion='16.0',
+              CFBundleShortVersionString='0.15.0', CFBundleVersion='12', MinimumOSVersion='16.0',
               CFBundleSupportedPlatforms=['iPhoneOS'], LSRequiresIPhoneOS=True, UIDeviceFamily=[1,2],
               UIFileSharingEnabled=True, LSSupportsOpeningDocumentsInPlace=True,
               UILaunchScreen={}, UISupportedInterfaceOrientations=['UIInterfaceOrientationPortrait','UIInterfaceOrientationLandscapeLeft','UIInterfaceOrientationLandscapeRight'],
@@ -1025,14 +1099,14 @@ jobs:
           grep -F 'GSMem::ReadCT32' ios-report/probe-symbols.txt
           grep -F 'probe_return_42_0x100000' ios-report/probe-symbols.txt
           grep -F 'RunSyntheticAot' ios-report/probe-symbols.txt
-          (cd probe-build && zip -q -r ../F1-06-iOS-v0.14.0-Probe-unsigned.ipa Payload)
-          unzip -t F1-06-iOS-v0.14.0-Probe-unsigned.ipa
+          (cd probe-build && zip -q -r ../F1-06-iOS-v0.15.0-Probe-unsigned.ipa Payload)
+          unzip -t F1-06-iOS-v0.15.0-Probe-unsigned.ipa
       - name: Upload unsigned native probe IPA
         if: ${{ steps.probe.outcome == 'success' }}
         uses: actions/upload-artifact@v4
         with:
-          name: F1-06-iOS-v0.14.0-Probe-unsigned
-          path: F1-06-iOS-v0.14.0-Probe-unsigned.ipa
+          name: F1-06-iOS-v0.15.0-Probe-unsigned
+          path: F1-06-iOS-v0.15.0-Probe-unsigned.ipa
           if-no-files-found: error
       - name: Summarize component results
         if: always()
@@ -1064,7 +1138,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: F1-06-iOS-v0.14.0-components
+          name: F1-06-iOS-v0.15.0-components
           path: ios-report/
           if-no-files-found: warn
       - name: Enforce component results
