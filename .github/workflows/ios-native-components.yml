@@ -1,4 +1,4 @@
-name: F1-06-iOS v0.5.0 - Native component probe IPA
+name: F1-06-iOS v0.6.0 - GS VRAM Metal and audio probe
 on:
   workflow_dispatch:
     inputs:
@@ -221,6 +221,12 @@ jobs:
           cat > probe-build/probe.mm <<'OBJC'
           #import <UIKit/UIKit.h>
           #import <Metal/Metal.h>
+          #import <MetalKit/MetalKit.h>
+          #import <AVFoundation/AVFoundation.h>
+          #import <GameController/GameController.h>
+          #include "runtime/gs/ps2_gs_memory.h"
+          #include <vector>
+          #include <cmath>
           #include "ps2x/iop/ps2_path.h"
           #include "emulator/core/iop_memory.h"
           #include "ps2_audio_sistema.h"
@@ -249,11 +255,103 @@ jobs:
                   }
                   id<MTLDevice> gpu = MTLCreateSystemDefaultDevice();
                   [lines addObject:gpu ? [NSString stringWithFormat:@"PASS  Metal device: %@", gpu.name] : @"FAIL  Metal device unavailable"];
-                  [lines addObject:@"\nNot yet tested: game boot, graphics rendering, audio output, controls."];
+                  [lines addObject:@"\nNot yet tested: game boot and complete PS2 graphics/audio integration."];
                   return [lines componentsJoinedByString:@"\n\n"];
               }
           }
-          @interface ProbeController : UIViewController
+          
+          @interface ProbeRenderer : NSObject<MTKViewDelegate>
+          @property(nonatomic,strong) id<MTLCommandQueue> queue;
+          @property(nonatomic,strong) id<MTLRenderPipelineState> pipeline;
+          @property(nonatomic,strong) id<MTLTexture> texture;
+          @property(nonatomic,weak) UILabel *status;
+          @property(nonatomic,weak) UILabel *input;
+          @property(nonatomic) float shift;
+          @property(nonatomic) BOOL submitted;
+          - (instancetype)initWithView:(MTKView *)view status:(UILabel *)status input:(UILabel *)input;
+          @end
+          @implementation ProbeRenderer
+          - (instancetype)initWithView:(MTKView *)view status:(UILabel *)status input:(UILabel *)input {
+              if (!(self=[super init])) return nil;
+              self.status=status; self.input=input;
+              id<MTLDevice> d=view.device;
+              if (!d) { status.text=@"FAIL Metal device"; return self; }
+              std::vector<uint8_t> ram(GSMem::MEMORY_SIZE,0);
+              std::vector<uint32_t> pixels(128*64);
+              GSMem::InitLookupTables();
+              auto pattern=[](unsigned x,unsigned y)->uint32_t {
+                  const uint32_t colors[]={0xff4040ef,0xff30b0f8,0xff60d030,0xffdfb030,0xffef6070,0xffe8e8e8};
+                  uint32_t c=colors[x*6/128];
+                  return ((x/8)^(y/8))&1 ? 0xff000000|((c&0x00fefefe)>>1) : c;
+              };
+              for(unsigned y=0;y<64;++y) for(unsigned x=0;x<128;++x)
+                  GSMem::WriteCT32(ram.data(),0,2,x,y,pattern(x,y));
+              bool ok=true;
+              for(unsigned y=0;y<64;++y) for(unsigned x=0;x<128;++x) {
+                  uint32_t c=GSMem::ReadCT32(ram.data(),0,2,x,y);
+                  pixels[y*128+x]=c;
+                  if(c!=pattern(x,y)) ok=false;
+              }
+              if(!ok) { status.text=@"FAIL Original GS VRAM roundtrip"; return self; }
+              MTLTextureDescriptor *td=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:128 height:64 mipmapped:NO];
+              td.storageMode=MTLStorageModeShared; td.usage=MTLTextureUsageShaderRead;
+              self.texture=[d newTextureWithDescriptor:td];
+              if(!self.texture) { status.text=@"FAIL Texture allocation"; return self; }
+              [self.texture replaceRegion:MTLRegionMake2D(0,0,128,64) mipmapLevel:0 withBytes:pixels.data() bytesPerRow:512];
+              self.queue=[d newCommandQueue];
+              NSString *shader=@"#include <metal_stdlib>\nusing namespace metal;\nstruct V { float4 p [[position]]; float2 uv; };\nvertex V pv(uint i [[vertex_id]]) { float2 a=float2((i<<1)&2,i&2); V o; o.p=float4(a*2-1,0,1); o.uv=float2(a.x,1-a.y); return o; }\nfragment float4 pf(V in [[stage_in]], texture2d<float> t [[texture(0)]], constant float &shift [[buffer(0)]]) { constexpr sampler s(coord::normalized,address::repeat,filter::nearest); return t.sample(s,in.uv+float2(shift,0)); }\n";
+              NSError *err=nil;
+              id<MTLLibrary> lib=[d newLibraryWithSource:shader options:nil error:&err];
+              if(!lib) { status.text=[NSString stringWithFormat:@"FAIL Shader: %@",err.localizedDescription]; return self; }
+              MTLRenderPipelineDescriptor *pd=[MTLRenderPipelineDescriptor new];
+              pd.vertexFunction=[lib newFunctionWithName:@"pv"]; pd.fragmentFunction=[lib newFunctionWithName:@"pf"];
+              pd.colorAttachments[0].pixelFormat=view.colorPixelFormat;
+              self.pipeline=[d newRenderPipelineStateWithDescriptor:pd error:&err];
+              status.text=self.pipeline && self.queue ? @"PASS Original GS VRAM roundtrip\nMetal draw pending" : [NSString stringWithFormat:@"FAIL Pipeline: %@",err.localizedDescription];
+              return self;
+          }
+          - (void)mtkView:(MTKView *)view drawableSizeWillChange:(CGSize)size {}
+          - (void)drawInMTKView:(MTKView *)view {
+              if(!self.pipeline || !self.queue || !self.texture) return;
+              float shift=self.shift;
+              GCExtendedGamepad *pad=GCController.controllers.firstObject.extendedGamepad;
+              if(pad) {
+                  float x=pad.leftThumbstick.xAxis.value;
+                  shift+=x*0.5f;
+                  if(fabsf(x)>0.08f || pad.buttonA.isPressed)
+                      self.input.text=[NSString stringWithFormat:@"PASS Controller: X %.2f / A %@",x,pad.buttonA.isPressed?@"down":@"up"];
+              }
+              MTLRenderPassDescriptor *pass=view.currentRenderPassDescriptor;
+              id<CAMetalDrawable> drawable=view.currentDrawable;
+              if(!pass || !drawable) return;
+              id<MTLCommandBuffer> cb=[self.queue commandBuffer];
+              id<MTLRenderCommandEncoder> enc=[cb renderCommandEncoderWithDescriptor:pass];
+              if(!enc) return;
+              [enc setRenderPipelineState:self.pipeline];
+              [enc setFragmentTexture:self.texture atIndex:0];
+              [enc setFragmentBytes:&shift length:sizeof(shift) atIndex:0];
+              [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+              [enc endEncoding]; [cb presentDrawable:drawable];
+              if(!self.submitted) {
+                  self.submitted=YES;
+                  __weak ProbeRenderer *weakSelf=self;
+                  [cb addCompletedHandler:^(id<MTLCommandBuffer> b) {
+                      BOOL ok=b.status==MTLCommandBufferStatusCompleted;
+                      dispatch_async(dispatch_get_main_queue(), ^{
+                          ProbeRenderer *owner=weakSelf;
+                          if(owner) owner.status.text=ok ? @"PASS Original GS VRAM roundtrip\nPASS Metal draw completed" : [NSString stringWithFormat:@"FAIL GPU: %@",b.error.localizedDescription];
+                      });
+                  }];
+              }
+              [cb commit];
+          }
+          @end
+          @interface ProbeController : UIViewController<AVAudioPlayerDelegate>
+          @property(nonatomic,strong) ProbeRenderer *renderer;
+          @property(nonatomic,strong) AVAudioPlayer *player;
+          @property(nonatomic,strong) UILabel *audioStatus;
+          @property(nonatomic,strong) UILabel *inputStatus;
+          @property(nonatomic,strong) MTKView *metalView;
           @end
           @implementation ProbeController
           - (void)viewDidLoad {
@@ -274,11 +372,36 @@ jobs:
               title.numberOfLines = 0;
               [stack addArrangedSubview:title];
               UILabel *sub = [[UILabel alloc] init];
-              sub.text = @"v0.5.0  •  NATIVE RUNTIME PROBE";
+              sub.text = @"v0.6.0  •  GRAPHICS / AUDIO PROBE";
               sub.textColor = UIColor.systemTealColor;
               sub.font = [UIFont monospacedSystemFontOfSize:13 weight:UIFontWeightSemibold];
               sub.numberOfLines = 0;
               [stack addArrangedSubview:sub];
+              UILabel *graphics=[self makeStatus:@"Graphics: initializing"];
+              [stack addArrangedSubview:graphics];
+              self.metalView=[[MTKView alloc] initWithFrame:CGRectZero device:MTLCreateSystemDefaultDevice()];
+              self.metalView.colorPixelFormat=MTLPixelFormatBGRA8Unorm;
+              self.metalView.preferredFramesPerSecond=30;
+              self.metalView.paused=YES;
+              [stack addArrangedSubview:self.metalView];
+              [self.metalView.heightAnchor constraintEqualToConstant:145].active=YES;
+              self.inputStatus=[self makeStatus:@"Move slider or connected controller"];
+              self.renderer=[[ProbeRenderer alloc] initWithView:self.metalView status:graphics input:self.inputStatus];
+              self.metalView.delegate=self.renderer;
+              self.metalView.paused=NO;
+              UISlider *slider=[UISlider new];
+              slider.minimumValue=-0.5f; slider.maximumValue=0.5f;
+              slider.accessibilityLabel=@"Shift graphics test pattern";
+              [slider addTarget:self action:@selector(sliderChanged:) forControlEvents:UIControlEventValueChanged];
+              [stack addArrangedSubview:slider];
+              [stack addArrangedSubview:self.inputStatus];
+              UIButton *play=[UIButton buttonWithType:UIButtonTypeSystem];
+              [play setTitle:@"PLAY AUDIO TEST" forState:UIControlStateNormal];
+              [play addTarget:self action:@selector(playTone:) forControlEvents:UIControlEventTouchUpInside];
+              [stack addArrangedSubview:play];
+              self.audioStatus=[self makeStatus:@"Audio: tap to hear a short tone"];
+              [stack addArrangedSubview:self.audioStatus];
+              [stack addArrangedSubview:[self makeStatus:@"ORIGINAL RUNTIME CHECKS"]];
               UILabel *result = [[UILabel alloc] init];
               result.text = RunChecks();
               result.font = [UIFont monospacedSystemFontOfSize:15 weight:UIFontWeightRegular];
@@ -298,6 +421,33 @@ jobs:
                   [stack.bottomAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.bottomAnchor constant:-30],
                   [stack.widthAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.widthAnchor constant:-48]
               ]];
+          }
+          - (UILabel *)makeStatus:(NSString *)text {
+              UILabel *l=[UILabel new]; l.text=text; l.textColor=UIColor.whiteColor;
+              l.numberOfLines=0; l.font=[UIFont monospacedSystemFontOfSize:13 weight:UIFontWeightRegular]; return l;
+          }
+          - (void)sliderChanged:(UISlider *)s {
+              self.renderer.shift=s.value;
+              self.inputStatus.text=[NSString stringWithFormat:@"PASS Touch input: %.2f",s.value];
+          }
+          - (void)playTone:(UIButton *)sender {
+              NSError *err=nil;
+              AVAudioSession *session=AVAudioSession.sharedInstance;
+              if(![session setCategory:AVAudioSessionCategoryAmbient error:&err] || ![session setActive:YES error:&err]) {
+                  self.audioStatus.text=[NSString stringWithFormat:@"FAIL Audio session: %@",err.localizedDescription]; return;
+              }
+              NSURL *url=[NSBundle.mainBundle URLForResource:@"tone" withExtension:@"wav"];
+              if(!url) { self.audioStatus.text=@"FAIL Missing tone"; return; }
+              self.player=[[AVAudioPlayer alloc] initWithContentsOfURL:url error:&err];
+              self.player.delegate=self; self.player.volume=0.25;
+              if(self.player && [self.player prepareToPlay] && [self.player play]) self.audioStatus.text=@"Audio playing";
+              else self.audioStatus.text=[NSString stringWithFormat:@"FAIL Playback: %@",err.localizedDescription ?: @"unable to start"];
+          }
+          - (void)audioPlayerDidFinishPlaying:(AVAudioPlayer *)player successfully:(BOOL)flag {
+              self.audioStatus.text=flag?@"PASS Audio playback completed (confirm you heard it)":@"FAIL Audio playback";
+          }
+          - (void)audioPlayerDecodeErrorDidOccur:(AVAudioPlayer *)player error:(NSError *)error {
+              self.audioStatus.text=[NSString stringWithFormat:@"FAIL Audio decode: %@",error.localizedDescription];
           }
           @end
           @interface ProbeSceneDelegate : UIResponder <UIWindowSceneDelegate>
@@ -325,19 +475,25 @@ jobs:
           root="$PWD/third_party/PS2Recomp"
           xcrun --sdk iphoneos clang++ -arch arm64 -isysroot "$sdk" -miphoneos-version-min=16.0 \
             -std=c++20 -fobjc-arc -O2 -I"$root/ps2xIOP/include" -I"$root/ps2xIOP/src" \
+            -DUSE_SSE2NEON -I"$PWD/build-ios-runtime/_deps/sse2neon-src" \
             -I"$root/ps2xRuntime/include" -c probe-build/probe.mm -o probe-build/probe.o
           app=probe-build/Payload/F106Probe.app
           xcrun --sdk iphoneos clang++ -arch arm64 -isysroot "$sdk" -miphoneos-version-min=16.0 \
             probe-build/probe.o build-ios-runtime/ps2xRuntime/libps2_runtime.a build-ios-iop/libps2_iop.a \
-            -framework UIKit -framework Foundation -framework Metal -framework CoreGraphics \
+            -framework UIKit -framework Foundation -framework Metal -framework MetalKit -framework CoreGraphics -framework AVFoundation -framework GameController \
             -Wl,-map,ios-report/probe-link-map.txt -o "$app/F106Probe" 2>&1 | tee ios-report/probe-link.log
           python3 - <<'PY'
           import plistlib
           from pathlib import Path
+          import wave, math, struct
+          with wave.open('probe-build/Payload/F106Probe.app/tone.wav','wb') as audio:
+              audio.setnchannels(1); audio.setsampwidth(2); audio.setframerate(44100)
+              n = 17640
+              audio.writeframes(b''.join(struct.pack('<h', int(6000 * min(1, i/500, (n-1-i)/500) * math.sin(2*math.pi*440*i/44100))) for i in range(n)))
           info = dict(CFBundleDevelopmentRegion='en', CFBundleDisplayName='F1-06 Probe',
               CFBundleExecutable='F106Probe', CFBundleIdentifier='com.f106ios.runtimeprobe',
               CFBundleInfoDictionaryVersion='6.0', CFBundleName='F106Probe', CFBundlePackageType='APPL',
-              CFBundleShortVersionString='0.5.0', CFBundleVersion='1', MinimumOSVersion='16.0',
+              CFBundleShortVersionString='0.6.0', CFBundleVersion='2', MinimumOSVersion='16.0',
               CFBundleSupportedPlatforms=['iPhoneOS'], LSRequiresIPhoneOS=True, UIDeviceFamily=[1,2],
               UILaunchScreen={}, UISupportedInterfaceOrientations=['UIInterfaceOrientationPortrait','UIInterfaceOrientationLandscapeLeft','UIInterfaceOrientationLandscapeRight'],
               UIApplicationSceneManifest=dict(UIApplicationSupportsMultipleScenes=False,
@@ -351,14 +507,16 @@ jobs:
           xcrun nm "$app/F106Probe" | c++filt > ios-report/probe-symbols.txt
           grep -F 'IopMemory::read32' ios-report/probe-symbols.txt
           grep -F 'ps2x::audio::backendOrder' ios-report/probe-symbols.txt
-          (cd probe-build && zip -q -r ../F1-06-iOS-v0.5.0-Probe-unsigned.ipa Payload)
-          unzip -t F1-06-iOS-v0.5.0-Probe-unsigned.ipa
+          grep -F 'GSMem::WriteCT32' ios-report/probe-symbols.txt
+          grep -F 'GSMem::ReadCT32' ios-report/probe-symbols.txt
+          (cd probe-build && zip -q -r ../F1-06-iOS-v0.6.0-Probe-unsigned.ipa Payload)
+          unzip -t F1-06-iOS-v0.6.0-Probe-unsigned.ipa
       - name: Upload unsigned native probe IPA
         if: ${{ steps.probe.outcome == 'success' }}
         uses: actions/upload-artifact@v4
         with:
-          name: F1-06-iOS-v0.5.0-Probe-unsigned
-          path: F1-06-iOS-v0.5.0-Probe-unsigned.ipa
+          name: F1-06-iOS-v0.6.0-Probe-unsigned
+          path: F1-06-iOS-v0.6.0-Probe-unsigned.ipa
           if-no-files-found: error
       - name: Summarize component results
         if: always()
@@ -382,7 +540,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: F1-06-iOS-v0.5.0-components
+          name: F1-06-iOS-v0.6.0-components
           path: ios-report/
           if-no-files-found: warn
       - name: Enforce component results
