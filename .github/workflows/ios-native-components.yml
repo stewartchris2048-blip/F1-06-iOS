@@ -1,4 +1,4 @@
-name: F1-06-iOS v0.3.0 - Core runtime compatibility
+name: F1-06-iOS v0.3.1 - Core runtime compatibility
 on:
   workflow_dispatch:
     inputs:
@@ -89,6 +89,70 @@ jobs:
           cmake --build build-host-recomp --target ps2_recomp --parallel 3 2>&1 | tee ios-report/recompiler-build.log
           test -x build-host-recomp/ps2xRecomp/ps2_recomp
           file build-host-recomp/ps2xRecomp/ps2_recomp | tee ios-report/recompiler-architecture.txt
+      - name: Adapt graphics SIMD headers for ARM64
+        if: ${{ github.event_name == 'push' || inputs.full_engine_checks == true }}
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          root = Path("third_party/PS2Recomp/ps2xRuntime/src/lib/gs")
+          for name in ("gs_cpu_backend.cpp", "gs_frontend.cpp"):
+              p = root / name
+              source = p.read_text()
+              # The base CMake already fetches SSE2NEON and sets USE_SSE2NEON.
+              # Keep existing Intel code on Intel; select its ARM equivalents on ARM.
+              rx = re.compile(r'^([ \t]*#[ \t]*include[ \t]*[<"](?:immintrin|xmmintrin|emmintrin|tmmintrin|smmintrin|pmmintrin|nmmintrin|mmintrin|x86intrin)\.h[>"][^\n]*)
+        id: runtime
+        if: ${{ github.event_name == 'push' || inputs.full_engine_checks == true }}
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          cmake -S third_party/PS2Recomp -B build-host-runtime -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_SYSTEM_PROCESSOR=arm64 \
+            -DPS2X_BUILD_RECOMP=OFF -DPS2X_BUILD_RUNTIME=ON \
+            -DPS2X_BUILD_ANALYZER=OFF -DPS2X_BUILD_TEST=OFF -DPS2X_BUILD_STUDIO=OFF \
+            -DPS2X_ENABLE_FFMPEG=OFF -DPS2X_ENABLE_DEBUG_UI=OFF \
+            -DPS2X_ENABLE_SCCACHE=OFF 2>&1 | tee ios-report/runtime-configure.log
+          cmake --build build-host-runtime --target ps2_runtime --parallel 3 -- -k 0 2>&1 | tee ios-report/runtime-build.log
+      - name: Summarize component results
+        if: always()
+        env:
+          IOP: ${{ steps.iop.outcome }}
+          RECOMP: ${{ steps.recompiler.outcome }}
+          RUNTIME: ${{ steps.runtime.outcome }}
+        run: |
+          mkdir -p ios-report
+          {
+            echo "iPhone IOP static library: $IOP"
+            echo "Host static recompiler: $RECOMP"
+            echo "macOS ARM64 core runtime: $RUNTIME"
+            echo "No game ELF, generated game code, playable IPA or gameplay tested."
+          } | tee ios-report/result.txt | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Upload component reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: F1-06-iOS-v0.3.1-components
+          path: ios-report/
+          if-no-files-found: warn
+      - name: Enforce component results
+        if: always()
+        env:
+          IOP: ${{ steps.iop.outcome }}
+          RECOMP: ${{ steps.recompiler.outcome }}
+          RUNTIME: ${{ steps.runtime.outcome }}
+        run: |
+          test "$IOP" = success
+          test "$RECOMP" = success
+          test "$RUNTIME" = success || test "$RUNTIME" = skipped
+, re.M)
+              source, count = rx.subn(lambda m: "#if defined(USE_SSE2NEON)\n#include <sse2neon.h>\n#else\n" + m.group(1) + "\n#endif", source)
+              # Some patched SSE blocks have no usable include on ARM.
+              source = "#if defined(USE_SSE2NEON)\n#include <sse2neon.h>\n#endif\n" + source
+              p.write_text(source)
+              print(f"{name}: ARM SIMD header enabled; {count} Intel includes guarded")
+          PY
       - name: Desktop ARM64 core runtime compile
         id: runtime
         if: ${{ github.event_name == 'push' || inputs.full_engine_checks == true }}
@@ -121,7 +185,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: F1-06-iOS-v0.3.0-components
+          name: F1-06-iOS-v0.3.1-components
           path: ios-report/
           if-no-files-found: warn
       - name: Enforce component results
