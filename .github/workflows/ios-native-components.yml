@@ -1,4 +1,4 @@
-name: F1-06-iOS v0.4.1 - iPhone SDK runtime compilation
+name: F1-06-iOS v0.4.2 - iPhone SDK runtime compilation
 on:
   workflow_dispatch:
     inputs:
@@ -181,7 +181,14 @@ jobs:
               '    FetchContent_MakeAvailable(raylib)',
               'endif()',
           ])
-          p.write_text(s.replace(old, replacement))
+          s = s.replace(old, replacement)
+          audio_begin = "    get_target_property(PS2X_RAYLIB_SRC_DIR raylib SOURCE_DIR)"
+          audio_end = "    set_property(TARGET raylib PROPERTY SOURCES ${PS2X_RAYLIB_SOURCES})"
+          assert s.count(audio_begin) == 1 and s.count(audio_end) == 1, "Unexpected desktop audio patch"
+          a = s.index(audio_begin)
+          b = s.index(audio_end, a) + len(audio_end)
+          s = s[:a] + '    if(NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")\n' + s[a:b] + "\n    endif()" + s[b:]
+          p.write_text(s)
           PY
           test -f "$PWD/build-host-runtime/_deps/raylib-src/src/raylib.h"
           cmake -S third_party/PS2Recomp -B build-ios-runtime -G Ninja \
@@ -220,7 +227,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: F1-06-iOS-v0.4.1-components
+          name: F1-06-iOS-v0.4.2-components
           path: ios-report/
           if-no-files-found: warn
       - name: Enforce component results
