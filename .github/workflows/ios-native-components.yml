@@ -1,4 +1,4 @@
-name: F1-06-iOS v0.3.5 - Core runtime compatibility
+name: F1-06-iOS v0.4.0 - iPhone SDK runtime compilation
 on:
   workflow_dispatch:
     inputs:
@@ -160,25 +160,65 @@ jobs:
             -DPS2X_ENABLE_FFMPEG=OFF -DPS2X_ENABLE_DEBUG_UI=OFF \
             -DPS2X_ENABLE_SCCACHE=OFF 2>&1 | tee ios-report/runtime-configure.log
           cmake --build build-host-runtime --target ps2_runtime --parallel 3 -- -k 0 2>&1 | tee ios-report/runtime-build.log
+      - name: Cross-compile core runtime against iPhone SDK
+        id: iosruntime
+        if: ${{ (github.event_name == 'push' || inputs.full_engine_checks == true) && steps.runtime.outcome == 'success' }}
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("third_party/PS2Recomp/ps2xRuntime/CMakeLists.txt")
+          s = p.read_text()
+          old = "FetchContent_MakeAvailable(raylib)"
+          assert s.count(old) == 1, "Unexpected raylib integration"
+          # Compile only: the desktop window/audio library is not linked on iOS yet.
+          replacement = """if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
+        add_library(raylib INTERFACE)
+        target_include_directories(raylib INTERFACE "${PS2X_IOS_RAYLIB_HEADERS}")
+    else()
+        FetchContent_MakeAvailable(raylib)
+    endif()"""
+          p.write_text(s.replace(old, replacement))
+          PY
+          test -f "$PWD/build-host-runtime/_deps/raylib-src/src/raylib.h"
+          cmake -S third_party/PS2Recomp -B build-ios-runtime -G Ninja \
+            -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphoneos \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_SYSTEM_PROCESSOR=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=16.0 -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+            -DPS2X_BUILD_RECOMP=OFF -DPS2X_BUILD_RUNTIME=ON \
+            -DPS2X_BUILD_ANALYZER=OFF -DPS2X_BUILD_TEST=OFF -DPS2X_BUILD_STUDIO=OFF \
+            -DPS2X_ENABLE_FFMPEG=OFF -DPS2X_ENABLE_DEBUG_UI=OFF -DPS2X_ENABLE_SCCACHE=OFF \
+            -DPS2X_IOS_RAYLIB_HEADERS="$PWD/build-host-runtime/_deps/raylib-src/src" \
+            2>&1 | tee ios-report/ios-runtime-configure.log
+          cmake --build build-ios-runtime --target ps2_runtime --parallel 3 -- -k 0 2>&1 | tee ios-report/ios-runtime-build.log
+          test -s build-ios-runtime/ps2xRuntime/libps2_runtime.a
+          xcrun lipo build-ios-runtime/ps2xRuntime/libps2_runtime.a -verify_arch arm64
+          xcrun otool -l build-ios-runtime/ps2xRuntime/libps2_runtime.a > ios-report/ios-runtime-load-commands.txt
+          grep -A4 LC_BUILD_VERSION ios-report/ios-runtime-load-commands.txt | head -n 20 || true
+          cp build-ios-runtime/ps2xRuntime/libps2_runtime.a ios-report/
       - name: Summarize component results
         if: always()
         env:
           IOP: ${{ steps.iop.outcome }}
           RECOMP: ${{ steps.recompiler.outcome }}
           RUNTIME: ${{ steps.runtime.outcome }}
+          IOS_RUNTIME: ${{ steps.iosruntime.outcome }}
         run: |
           mkdir -p ios-report
           {
             echo "iPhone IOP static library: $IOP"
             echo "Host static recompiler: $RECOMP"
             echo "macOS ARM64 core runtime: $RUNTIME"
+            echo "iPhone SDK runtime archive (compile only): $IOS_RUNTIME"
             echo "No game ELF, generated game code, playable IPA or gameplay tested."
           } | tee ios-report/result.txt | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Upload component reports
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: F1-06-iOS-v0.3.5-components
+          name: F1-06-iOS-v0.4.0-components
           path: ios-report/
           if-no-files-found: warn
       - name: Enforce component results
@@ -187,7 +227,9 @@ jobs:
           IOP: ${{ steps.iop.outcome }}
           RECOMP: ${{ steps.recompiler.outcome }}
           RUNTIME: ${{ steps.runtime.outcome }}
+          IOS_RUNTIME: ${{ steps.iosruntime.outcome }}
         run: |
           test "$IOP" = success
           test "$RECOMP" = success
           test "$RUNTIME" = success || test "$RUNTIME" = skipped
+          test "$IOS_RUNTIME" = success || { test "$RUNTIME" = skipped && test "$IOS_RUNTIME" = skipped; }
