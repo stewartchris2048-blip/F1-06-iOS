@@ -1,4 +1,4 @@
-name: F1-06-iOS v0.4.0 - iPhone SDK runtime compilation
+name: F1-06-iOS v0.4.1 - iPhone SDK runtime compilation
 on:
   workflow_dispatch:
     inputs:
@@ -173,12 +173,14 @@ jobs:
           old = "FetchContent_MakeAvailable(raylib)"
           assert s.count(old) == 1, "Unexpected raylib integration"
           # Compile only: the desktop window/audio library is not linked on iOS yet.
-          replacement = """if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
-        add_library(raylib INTERFACE)
-        target_include_directories(raylib INTERFACE "${PS2X_IOS_RAYLIB_HEADERS}")
-    else()
-        FetchContent_MakeAvailable(raylib)
-    endif()"""
+          replacement = "\n".join([
+              'if(CMAKE_SYSTEM_NAME STREQUAL "iOS")',
+              '    add_library(raylib INTERFACE)',
+              '    target_include_directories(raylib INTERFACE "${PS2X_IOS_RAYLIB_HEADERS}")',
+              'else()',
+              '    FetchContent_MakeAvailable(raylib)',
+              'endif()',
+          ])
           p.write_text(s.replace(old, replacement))
           PY
           test -f "$PWD/build-host-runtime/_deps/raylib-src/src/raylib.h"
@@ -218,7 +220,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: F1-06-iOS-v0.4.0-components
+          name: F1-06-iOS-v0.4.1-components
           path: ios-report/
           if-no-files-found: warn
       - name: Enforce component results
