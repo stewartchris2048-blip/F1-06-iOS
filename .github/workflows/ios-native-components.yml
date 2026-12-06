@@ -599,7 +599,6 @@ jobs:
                       if(delay) {pc=target;delay=false;} else pc+=4;
                   }
                   startupResult=[NSString stringWithFormat:@"%@ EE startup prefix (interpreted)\nRAM: 32 MiB / %u segments\nExecuted: %u\nStop PC: 0x%08x word=0x%08x\nStop reason: %@\nPending delay slot: %@\nHI/LO banks: %llu/%llu/%llu/%llu",prefixOK?@"PASS":@"FAIL",loaded,executed,pc,stopWord,reason,delay?@"YES":@"NO",(unsigned long long)hi[0],(unsigned long long)lo[0],(unsigned long long)hi[1],(unsigned long long)lo[1]];
-                  [startupResult length];
                   // Trace is written only to the report, not the diagnostic label.
                   startupResult=[startupResult stringByAppendingFormat:@"\nTrace (first 96 fetches):\n%@",trace];
               }
@@ -667,7 +666,7 @@ jobs:
               [analysis appendFormat:@"Hash matches supplied PAL fingerprint: %@\nMMI words: %llu\nCOP2 words: %llu\nLQ/SQ words: %llu\nJR RA patterns: %llu\nRegister-only suffix candidates: %llu\n",hashMatch?@"YES":@"NO",(unsigned long long)mmi,(unsigned long long)cop2,(unsigned long long)quad,(unsigned long long)candidates,(unsigned long long)leafCandidates];
               [analysis appendString:@"SPECIAL function histogram:\n"];
               for(unsigned i=0;i<64;++i) if(special[i]) [analysis appendFormat:@"0x%02x: %llu\n",i,(unsigned long long)special[i]];
-              [analysis appendFormat:@"%@\n%@\n",blockResult,[[startupResult componentsSeparatedByString:@"\nTrace (first 96 fetches):"] firstObject]];
+              [analysis appendFormat:@"%@\n%@\n",blockResult,startupResult];
               [analysis appendString:details];
               [analysis appendString:@"Candidates are heuristic; native test covers only the verified three-word suffix in an isolated scalar context. Full game boot not tested.\n"];
               NSURL *docs=[NSFileManager.defaultManager URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask].firstObject;
@@ -677,7 +676,7 @@ jobs:
               NSString *reportStatus=saved ? @"PASS Analysis saved: Logs/ELF-analysis.txt" : [NSString stringWithFormat:@"FAIL Report save: %@",writeError.localizedDescription ?: @"No documents directory"];
               NSString *identity=named ? @"PAL serial candidate: SCES-53950" : @"ELF valid; expected PAL filename not found";
               NSString *mode=disc ? @"ISO9660 / SYSTEM.CNF BOOT2 matched" : @"Standalone ELF (disc assets not validated)";
-              return [NSString stringWithFormat:@"PASS %@\n%@\nPASS MIPS ELF32 headers\nEntry: 0x%08x\nELF: %llu bytes\nSHA-256: %@\n %@\nNot bootable until AOT recompilation.\n%@\nAnalyzed words: %llu\nCandidate suffixes: %llu\nBounded code samples in report (matching PAL only)\n%@\n%@",mode,identity,entry,(unsigned long long)e.len,sha,hashMatch?@"PASS Supplied PAL fingerprint matched":@"FAIL Supplied PAL fingerprint mismatch",reportStatus,(unsigned long long)words,(unsigned long long)leafCandidates,blockResult,startupResult];
+              return [NSString stringWithFormat:@"PASS %@\n%@\nPASS MIPS ELF32 headers\nEntry: 0x%08x\nELF: %llu bytes\nSHA-256: %@\n %@\nNot bootable until AOT recompilation.\n%@\nAnalyzed words: %llu\nCandidate suffixes: %llu\nBounded code samples in report (matching PAL only)\n%@\n%@",mode,identity,entry,(unsigned long long)e.len,sha,hashMatch?@"PASS Supplied PAL fingerprint matched":@"FAIL Supplied PAL fingerprint mismatch",reportStatus,(unsigned long long)words,(unsigned long long)leafCandidates,blockResult,[[startupResult componentsSeparatedByString:@"\nTrace (first 96 fetches):"] firstObject]];
           }
           static NSString *inspect(NSURL *url) {
               Reader r(url);
