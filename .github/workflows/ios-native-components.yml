@@ -1,4 +1,4 @@
-name: F1-06-iOS v0.12.0 - Bounded game code extraction
+name: F1-06-iOS v0.13.0 - Native game instruction sequence test
 on:
   workflow_dispatch:
     inputs:
@@ -288,6 +288,20 @@ jobs:
           digest=hashlib.sha256(p.read_bytes()).hexdigest()
           assert digest == '593d6c2b2703e492db640295d20a6a295a47f4d934fb878c152daf0ccc3b7466', 'Generated probe changed; review its runtime dependencies before execution: '+digest
           PY
+          # Translate the reviewed three-instruction sequence at build time.
+          python3 - <<'PY'
+          from pathlib import Path
+          words = (0x24840001, 0x03e00008, 0x00871023)
+          assert words[0] >> 26 == 9 and words[1] == 0x03e00008 and words[2] & 63 == 0x23
+          rs, rt, imm = (words[0] >> 21)&31, (words[0] >> 16)&31, words[0]&65535
+          imm = imm if imm < 32768 else imm-65536
+          a,b,d = (words[2]>>21)&31,(words[2]>>16)&31,(words[2]>>11)&31
+          Path('probe-build/game-block.inc').write_text(
+              f'g[{rt}]=extend32(uint32_t(g[{rs}])+uint32_t({imm}));\n'
+              'const uint32_t target=uint32_t(g[31]);\n'
+              f'g[{d}]=extend32(uint32_t(g[{a}])-uint32_t(g[{b}]));\n'
+              'return target;\n')
+          PY
           cat > probe-build/aot-check.cpp <<'CPP'
           #include <cstdint>
           #include "ps2_runtime.h"
@@ -296,6 +310,35 @@ jobs:
           extern const uint32_t g_ps2RecompiledFunctionTableEnd;
           extern const uint32_t g_ps2RecompiledFunctionTableSlotCount;
           extern PS2Runtime::RecompiledFunction g_ps2RecompiledFunctionTable[];
+          static uint64_t extend32(uint32_t v) {
+              return uint64_t(v) | ((v & 0x80000000u) ? 0xffffffff00000000ull : 0ull);
+          }
+          static uint32_t GameBlock(uint64_t *g) {
+          #include "game-block.inc"
+          }
+          extern "C" int RunGameBlock(uint32_t *passed, uint32_t *total) {
+              if(!passed || !total) return 0;
+              *passed=0; *total=0;
+              const uint32_t inputs[][2]={{10,3},{0,1},{0x7fffffffu,0},{0xffffffffu,1},{0x80000000u,0x7fffffffu},{5,20}};
+              for(const auto &input:inputs) {
+                  uint64_t g[32]={};
+                  for(unsigned i=1;i<32;++i) g[i]=0x1122334400000000ull+i;
+                  g[4]=input[0]; g[7]=input[1]; g[31]=0x00102000;
+                  uint64_t expected[32];
+                  for(unsigned i=0;i<32;++i) expected[i]=g[i];
+                  // Independent scalar reference for the ADDIU and SUBU low-word results.
+                  auto sign=[](uint32_t x)->uint64_t {
+                      return x>=0x80000000u ? uint64_t(int64_t(x)-4294967296ll) : uint64_t(x);
+                  };
+                  expected[4]=sign(uint32_t(uint64_t(input[0])+1));
+                  expected[2]=sign(uint32_t(uint64_t(uint32_t(expected[4]))+0x100000000ull-input[1]));
+                  const uint32_t pc=GameBlock(g);
+                  bool ok=pc==0x00102000;
+                  for(unsigned i=0;i<32;++i) if(g[i]!=expected[i]) ok=false;
+                  ++*total; if(ok) ++*passed;
+              }
+              return *passed==*total && *total!=0;
+          }
           extern "C" int RunSyntheticAot(uint32_t *value, uint32_t *returnedPC) {
               constexpr uint32_t entry=0x00100000u, returnPC=0x00102000u;
               if (!value || !returnedPC) return 0;
@@ -333,6 +376,7 @@ jobs:
           #include "ps2_audio_sistema.h"
           #include <exception>
           extern "C" int RunSyntheticAot(uint32_t *,uint32_t *);
+          extern "C" int RunGameBlock(uint32_t *,uint32_t *);
           
           // Read only a bounded span; the disc itself is never copied or mapped into RAM.
           namespace Import {
@@ -407,6 +451,21 @@ jobs:
               unsigned char digest[CC_SHA256_DIGEST_LENGTH]; CC_SHA256_Final(digest,&ctx);
               NSMutableString *sha=[NSMutableString string]; for(unsigned char v:digest) [sha appendFormat:@"%02x",(unsigned)v];
               BOOL hashMatch=[sha isEqualToString:@"9504a9fa65bfe927c3a2365b6e873a9bca54280544c873cc924c8fe8fe5bb97a"];
+              bool blockMatch=false;
+              if(hashMatch) {
+                  for(unsigned i=0;i<count;++i) {
+                      size_t p=size_t(i)*phsize;
+                      if(u32(ph,p)!=1 || !(u32(ph,p+24)&1)) continue;
+                      uint32_t pos=u32(ph,p+4),va=u32(ph,p+8),fs=u32(ph,p+16);
+                      constexpr uint32_t target=0x0010626c;
+                      if(target<va || uint64_t(target)-va+12>fs) continue;
+                      Bytes code=r.read(e.off+pos+uint64_t(target)-va,12);
+                      blockMatch=u32(code,0)==0x24840001 && u32(code,4)==0x03e00008 && u32(code,8)==0x00871023;
+                  }
+              }
+              uint32_t blockPassed=0,blockTotal=0;
+              int blockStatus=blockMatch ? RunGameBlock(&blockPassed,&blockTotal) : 0;
+              NSString *blockResult=blockMatch ? [NSString stringWithFormat:@"%@ Native game sequence 0x0010626c (scalar GPR / delay slot): %u/%u",blockStatus?@"PASS":@"FAIL",blockPassed,blockTotal] : @"SKIP Native game sequence: local bytes or fingerprint mismatch";
               uint64_t histogram[64]={}, special[64]={}, words=0, candidates=0, leafCandidates=0;
               uint64_t mmi=0,cop2=0,quad=0;
               auto simple=[](uint32_t w)->bool {
@@ -415,7 +474,7 @@ jobs:
                   return op==9 || (op>=10 && op<=15);
               };
               NSMutableString *details=[NSMutableString string];
-              NSMutableString *analysis=[NSMutableString stringWithFormat:@"F1-06 ELF analysis v0.12.0\nSHA-256: %@\nEntry: 0x%08x\n",sha,entry];
+              NSMutableString *analysis=[NSMutableString stringWithFormat:@"F1-06 ELF analysis v0.13.0\nSHA-256: %@\nEntry: 0x%08x\n",sha,entry];
               for(unsigned i=0;i<count;++i) {
                   size_t p=size_t(i)*phsize;
                   if(u32(ph,p)!=1 || !(u32(ph,p+24)&1)) continue;
@@ -471,8 +530,9 @@ jobs:
               [analysis appendFormat:@"Hash matches supplied PAL fingerprint: %@\nMMI words: %llu\nCOP2 words: %llu\nLQ/SQ words: %llu\nJR RA patterns: %llu\nRegister-only suffix candidates: %llu\n",hashMatch?@"YES":@"NO",(unsigned long long)mmi,(unsigned long long)cop2,(unsigned long long)quad,(unsigned long long)candidates,(unsigned long long)leafCandidates];
               [analysis appendString:@"SPECIAL function histogram:\n"];
               for(unsigned i=0;i<64;++i) if(special[i]) [analysis appendFormat:@"0x%02x: %llu\n",i,(unsigned long long)special[i]];
+              [analysis appendFormat:@"%@\n",blockResult];
               [analysis appendString:details];
-              [analysis appendString:@"Candidates are heuristic, may be data or partial functions; no game code executed.\n"];
+              [analysis appendString:@"Candidates are heuristic; native test covers only the verified three-word suffix in an isolated scalar context. Full game boot not tested.\n"];
               NSURL *docs=[NSFileManager.defaultManager URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask].firstObject;
               NSURL *report=[[docs URLByAppendingPathComponent:@"Logs" isDirectory:YES] URLByAppendingPathComponent:@"ELF-analysis.txt"];
               NSError *writeError=nil;
@@ -480,7 +540,7 @@ jobs:
               NSString *reportStatus=saved ? @"PASS Analysis saved: Logs/ELF-analysis.txt" : [NSString stringWithFormat:@"FAIL Report save: %@",writeError.localizedDescription ?: @"No documents directory"];
               NSString *identity=named ? @"PAL serial candidate: SCES-53950" : @"ELF valid; expected PAL filename not found";
               NSString *mode=disc ? @"ISO9660 / SYSTEM.CNF BOOT2 matched" : @"Standalone ELF (disc assets not validated)";
-              return [NSString stringWithFormat:@"PASS %@\n%@\nPASS MIPS ELF32 headers\nEntry: 0x%08x\nELF: %llu bytes\nSHA-256: %@\n %@\nNot bootable until AOT recompilation.\n%@\nAnalyzed words: %llu\nCandidate suffixes: %llu\nBounded code samples in report (matching PAL only)",mode,identity,entry,(unsigned long long)e.len,sha,hashMatch?@"PASS Supplied PAL fingerprint matched":@"FAIL Supplied PAL fingerprint mismatch",reportStatus,(unsigned long long)words,(unsigned long long)leafCandidates];
+              return [NSString stringWithFormat:@"PASS %@\n%@\nPASS MIPS ELF32 headers\nEntry: 0x%08x\nELF: %llu bytes\nSHA-256: %@\n %@\nNot bootable until AOT recompilation.\n%@\nAnalyzed words: %llu\nCandidate suffixes: %llu\nBounded code samples in report (matching PAL only)\n%@",mode,identity,entry,(unsigned long long)e.len,sha,hashMatch?@"PASS Supplied PAL fingerprint matched":@"FAIL Supplied PAL fingerprint mismatch",reportStatus,(unsigned long long)words,(unsigned long long)leafCandidates,blockResult];
           }
           static NSString *inspect(NSURL *url) {
               Reader r(url);
@@ -657,7 +717,7 @@ jobs:
               title.numberOfLines = 0;
               [stack addArrangedSubview:title];
               UILabel *sub = [[UILabel alloc] init];
-              sub.text = @"v0.12.0  •  AOT / GAME CODE EXTRACTION";
+              sub.text = @"v0.13.0  •  AOT / GAME CODE EXECUTION TEST";
               sub.textColor = UIColor.systemTealColor;
               sub.font = [UIFont monospacedSystemFontOfSize:13 weight:UIFontWeightSemibold];
               sub.numberOfLines = 0;
@@ -883,7 +943,7 @@ jobs:
           info = dict(CFBundleDevelopmentRegion='en', CFBundleDisplayName='F1-06 Probe',
               CFBundleExecutable='F106Probe', CFBundleIdentifier='com.f106ios.runtimeprobe',
               CFBundleInfoDictionaryVersion='6.0', CFBundleName='F106Probe', CFBundlePackageType='APPL',
-              CFBundleShortVersionString='0.12.0', CFBundleVersion='9', MinimumOSVersion='16.0',
+              CFBundleShortVersionString='0.13.0', CFBundleVersion='10', MinimumOSVersion='16.0',
               CFBundleSupportedPlatforms=['iPhoneOS'], LSRequiresIPhoneOS=True, UIDeviceFamily=[1,2],
               UIFileSharingEnabled=True, LSSupportsOpeningDocumentsInPlace=True,
               UILaunchScreen={}, UISupportedInterfaceOrientations=['UIInterfaceOrientationPortrait','UIInterfaceOrientationLandscapeLeft','UIInterfaceOrientationLandscapeRight'],
@@ -902,14 +962,14 @@ jobs:
           grep -F 'GSMem::ReadCT32' ios-report/probe-symbols.txt
           grep -F 'probe_return_42_0x100000' ios-report/probe-symbols.txt
           grep -F 'RunSyntheticAot' ios-report/probe-symbols.txt
-          (cd probe-build && zip -q -r ../F1-06-iOS-v0.12.0-Probe-unsigned.ipa Payload)
-          unzip -t F1-06-iOS-v0.12.0-Probe-unsigned.ipa
+          (cd probe-build && zip -q -r ../F1-06-iOS-v0.13.0-Probe-unsigned.ipa Payload)
+          unzip -t F1-06-iOS-v0.13.0-Probe-unsigned.ipa
       - name: Upload unsigned native probe IPA
         if: ${{ steps.probe.outcome == 'success' }}
         uses: actions/upload-artifact@v4
         with:
-          name: F1-06-iOS-v0.12.0-Probe-unsigned
-          path: F1-06-iOS-v0.12.0-Probe-unsigned.ipa
+          name: F1-06-iOS-v0.13.0-Probe-unsigned
+          path: F1-06-iOS-v0.13.0-Probe-unsigned.ipa
           if-no-files-found: error
       - name: Summarize component results
         if: always()
@@ -936,7 +996,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: F1-06-iOS-v0.12.0-components
+          name: F1-06-iOS-v0.13.0-components
           path: ios-report/
           if-no-files-found: warn
       - name: Enforce component results
