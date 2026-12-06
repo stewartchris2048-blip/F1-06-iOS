@@ -1,0 +1,81 @@
+name: F1-06-iOS v0.1.0 - Runtime audit
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/ios-runtime-audit.yml'
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Prepare pinned original recompilation runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p third_party ios-report
+          git clone --no-checkout https://github.com/ran-j/PS2Recomp.git third_party/PS2Recomp
+          git -C third_party/PS2Recomp checkout --detach 2c5fbb9389e11dd95693385969490c9e8e6f57b4
+          git -C third_party/PS2Recomp submodule update --init --recursive
+          python3 - <<'PY'
+          import pathlib, subprocess
+          root = pathlib.Path.cwd()
+          patches = sorted((root / "parches").glob("*.patch"))
+          assert patches, "Missing upstream patches"
+          with (root / "ios-report/patches.txt").open("w") as log:
+              for patch in patches:
+                  print(patch.name, flush=True)
+                  subprocess.run(["git", "-C", str(root / "third_party/PS2Recomp"), "apply", "--whitespace=nowarn", str(patch)], check=True)
+                  log.write(patch.name + "\n")
+          PY
+      - name: Inspect platform dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import pathlib, re, json
+          root = pathlib.Path.cwd()
+          patterns = {
+              "windows": r'(?i)windows\.h|winsock2?\.h|d3d\d+\.h|\b(?:_WIN32|WINAPI|LoadLibrary[AW]?|GetProcAddress|WASAPI|DirectSound|WinMM)\b',
+              "x86_simd": r'(?i)\b(?:__m128\w*|__m256\w*|__m64|_mm\w*|__rdtsc|__cpuid)\b|(?:immintrin|xmmintrin|emmintrin|smmintrin)\.h',
+              "graphics": r'(?i)\b(?:vulkan|raylib|parallel-gs|MoltenVK|Metal)\b',
+              "audio": r'(?i)\b(?:WASAPI|DirectSound|WinMM|AudioUnit|CoreAudio|SDL_Audio)\b'
+          }
+          records = {}
+          for label, expr in patterns.items():
+              rx = re.compile(expr)
+              hits = []
+              for folder in ("src", "gpu", "third_party/PS2Recomp/ps2xRuntime", "third_party/PS2Recomp/ps2xRecomp"):
+                  for p in (root / folder).rglob("*"):
+                      if p.suffix.lower() not in {".h",".hpp",".c",".cpp",".cc",".mm",".cmake"} or not p.is_file():
+                          continue
+                      for n, line in enumerate(p.read_text(errors="replace").splitlines(), 1):
+                          if rx.search(line):
+                              hits.append({"file":str(p.relative_to(root)), "line":n, "text":line.strip()[:220]})
+              records[label] = hits
+          (root/"ios-report/platform-audit.json").write_text(json.dumps(records,indent=2))
+          for label, hits in records.items():
+              print(f"{label}: {len(hits)} candidate references")
+          PY
+      - name: Verify iOS ARM64 compiler target
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodebuild -version | tee ios-report/xcode.txt
+          xcrun --sdk iphoneos --show-sdk-version | tee ios-report/sdk.txt
+          printf 'int f1_ios_target_probe(void) { return 2006; }\n' > /tmp/f1-target-probe.c
+          xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -c /tmp/f1-target-probe.c -o /tmp/f1-target-probe.o
+          file /tmp/f1-target-probe.o | tee ios-report/arm64-target.txt
+          printf '%s\n' 'Runtime patches applied; platform audit and compiler probe completed.' 'No original game executable was translated or executed. No IPA produced.' >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload audit report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: F1-06-iOS-v0.1.0-audit
+          path: ios-report/
+          if-no-files-found: warn
