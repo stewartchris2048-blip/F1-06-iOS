@@ -1,4 +1,4 @@
-name: F1-06-iOS v0.3.2 - Core runtime compatibility
+name: F1-06-iOS v0.3.3 - Core runtime compatibility
 on:
   workflow_dispatch:
     inputs:
@@ -89,23 +89,53 @@ jobs:
           cmake --build build-host-recomp --target ps2_recomp --parallel 3 2>&1 | tee ios-report/recompiler-build.log
           test -x build-host-recomp/ps2xRecomp/ps2_recomp
           file build-host-recomp/ps2xRecomp/ps2_recomp | tee ios-report/recompiler-architecture.txt
-      - name: Adapt graphics SIMD headers for ARM64
+      - name: Adapt patched runtime for ARM64
         if: ${{ github.event_name == 'push' || inputs.full_engine_checks == true }}
         run: |
           python3 - <<'PY'
           from pathlib import Path
-          root = Path("third_party/PS2Recomp/ps2xRuntime/src/lib/gs")
+          import re
+          root = Path("third_party/PS2Recomp/ps2xRuntime")
           headers = ("immintrin.h", "xmmintrin.h", "emmintrin.h", "tmmintrin.h", "smmintrin.h", "pmmintrin.h", "nmmintrin.h", "mmintrin.h", "x86intrin.h")
-          for name in ("gs_cpu_backend.cpp", "gs_frontend.cpp"):
-              p = root / name
-              lines = ["#if defined(USE_SSE2NEON)", "#include <sse2neon.h>", "#endif"]
-              for line in p.read_text().splitlines():
+          for p in sorted(root.rglob("*")):
+              if p.suffix not in (".cpp", ".h", ".hpp") or not p.is_file():
+                  continue
+              source = p.read_text()
+              lines = []
+              for line in source.splitlines():
                   if line.lstrip().startswith("#include") and any("<" + h + ">" in line or '"' + h + '"' in line for h in headers):
                       lines.extend(["#if defined(USE_SSE2NEON)", "#include <sse2neon.h>", "#else", line, "#endif"])
                   else:
                       lines.append(line)
-              p.write_text("\n".join(lines) + "\n")
-              print(name + ": ARM SIMD headers adapted")
+              updated = "\n".join(lines) + "\n"
+              if updated != source and "#include <sse2neon.h>" in updated:
+                  p.write_text(updated)
+          p = root / "src/lib/gs/gs_cpu_backend.cpp"
+          s = p.read_text()
+          s = "#if defined(USE_SSE2NEON)\n#include <sse2neon.h>\n#endif\n" + s
+          s = s.replace("defined(_M_X64) || defined(_M_AMD64) || defined(__SSE2__)", "defined(_M_X64) || defined(_M_AMD64) || defined(__SSE2__) || defined(USE_SSE2NEON)")
+          old = "void WaitDone(uint64_t target, int reason, FirstNeed firstNeed = {})"
+          assert old in s, "WaitDone signature changed"
+          s = s.replace(old, "void WaitDone(uint64_t target, int reason) { WaitDone(target, reason, FirstNeed{}); }\n    void WaitDone(uint64_t target, int reason, FirstNeed firstNeed)")
+          p.write_text(s)
+          p = root / "src/lib/gs/gs_frontend.cpp"
+          p.write_text("#if defined(USE_SSE2NEON)\n#include <sse2neon.h>\n#endif\n" + p.read_text())
+          p = root / "src/lib/ps2_memory.cpp"
+          s = p.read_text().replace("__declspec(noinline)", "__attribute__((noinline))").replace("__forceinline", "inline __attribute__((always_inline))")
+          p.write_text(s)
+          p = root / "src/lib/vu/ps2_vu1_blocks.h"
+          s = p.read_text()
+          s = s.replace("#include <intrin.h>", "#include <sse2neon.h>")
+          s, n = re.subn(r'extern "C"\s+__declspec\(dllimport\)\s+void\s*\*\s*__stdcall\s+VirtualAlloc\s*\([^;]*\);', 'static inline void *VirtualAlloc(void *, size_t, unsigned long, unsigned long) { return nullptr; }', s)
+          assert n == 1, "Unexpected Windows JIT allocator declaration"
+          p.write_text(s)
+          p = root / "src/lib/vu/ps2_vu1_jit.h"
+          s = p.read_text()
+          s, n = re.subn(r'const bool s_jitEnabled\s*=\s*\[\]\(\)\s*\{.*?\}\(\);', 'constexpr bool s_jitEnabled = false;', s, count=1, flags=re.S)
+          assert n == 1, "Unexpected JIT enable flag"
+          s = s.replace("__cpuid(info, 1);", "/* ARM: x86 feature query disabled. */")
+          p.write_text(s)
+          print("ARM SIMD headers, compiler attributes and no-JIT selection adapted")
           PY
       - name: Desktop ARM64 core runtime compile
         id: runtime
@@ -139,7 +169,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: F1-06-iOS-v0.3.2-components
+          name: F1-06-iOS-v0.3.3-components
           path: ios-report/
           if-no-files-found: warn
       - name: Enforce component results
