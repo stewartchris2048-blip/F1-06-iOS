@@ -1,0 +1,136 @@
+name: F1-06-iOS v0.2.0 - Native components
+on:
+  workflow_dispatch:
+    inputs:
+      full_engine_checks:
+        description: Also attempt desktop ARM64 runtime compilation
+        type: boolean
+        default: false
+  push:
+    paths:
+      - '.github/workflows/ios-native-components.yml'
+permissions:
+  contents: read
+jobs:
+  native-components:
+    runs-on: macos-15
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Prepare patched PS2Recomp
+        run: |
+          set -euo pipefail
+          mkdir -p third_party ios-report
+          git clone --no-checkout https://github.com/ran-j/PS2Recomp.git third_party/PS2Recomp
+          git -C third_party/PS2Recomp checkout --detach 2c5fbb9389e11dd95693385969490c9e8e6f57b4
+          git -C third_party/PS2Recomp submodule update --init --recursive
+          python3 - <<'PY'
+          import pathlib, subprocess
+          root = pathlib.Path.cwd()
+          patches = sorted((root / "parches").glob("*.patch"))
+          assert patches, "Missing upstream patches"
+          with (root / "ios-report/patches.txt").open("w") as log:
+              for patch in patches:
+                  subprocess.run(["git", "-C", str(root / "third_party/PS2Recomp"), "apply", "--whitespace=nowarn", str(patch)], check=True)
+                  log.write(patch.name + "\n")
+          PY
+          uname -m | tee ios-report/host-arch.txt
+          xcodebuild -version | tee ios-report/xcode.txt
+          cmake --version
+          ninja --version
+      - name: Find JIT selection and ARM portability code
+        run: |
+          python3 - <<'PY'
+          import pathlib, re
+          root = pathlib.Path("third_party/PS2Recomp")
+          rx = re.compile(r'PS2X_VU1_JIT|s_jitEnabled|\b(?:mmap|mprotect|VirtualAlloc|VirtualProtect|MAP_JIT|USE_SSE2NEON)\b|__aarch64__|__x86_64__|_M_X64')
+          with open("ios-report/jit-arm-inventory.txt", "w") as out:
+              for p in sorted(root.rglob("*")):
+                  if not p.is_file() or p.suffix not in (".h", ".hpp", ".cpp", ".c", ".cmake", ".txt"):
+                      continue
+                  for n, line in enumerate(p.read_text(errors="replace").splitlines(), 1):
+                      if rx.search(line):
+                          print(f"{p.relative_to(root)}:{n}: {line.strip()[:300]}", file=out)
+          PY
+          grep -E 's_jitEnabled|PS2X_VU1_JIT|MAP_JIT|VirtualAlloc' ios-report/jit-arm-inventory.txt | head -n 45 || true
+      - name: Compile original PS2 IOP support library for iPhone
+        id: iop
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          cmake -S third_party/PS2Recomp/ps2xIOP -B build-ios-iop -G Ninja \
+            -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphoneos \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=16.0 \
+            -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DCMAKE_BUILD_TYPE=Release \
+            -DPS2X_IOP_BUILD_TESTS=OFF 2>&1 | tee ios-report/iop-configure.log
+          cmake --build build-ios-iop --target ps2_iop --parallel 3 2>&1 | tee ios-report/iop-build.log
+          test -s build-ios-iop/libps2_iop.a
+          xcrun lipo -info build-ios-iop/libps2_iop.a | tee ios-report/iop-architecture.txt
+          xcrun lipo -verify_arch arm64 build-ios-iop/libps2_iop.a
+          xcrun otool -l build-ios-iop/libps2_iop.a > ios-report/iop-load-commands.txt
+          grep -A4 LC_BUILD_VERSION ios-report/iop-load-commands.txt | head -n 20 || true
+          cp build-ios-iop/libps2_iop.a ios-report/
+      - name: Build patched host static recompiler
+        id: recompiler
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          cmake -S third_party/PS2Recomp -B build-host-recomp -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+            -DPS2X_BUILD_RECOMP=ON -DPS2X_BUILD_RUNTIME=OFF \
+            -DPS2X_BUILD_ANALYZER=OFF -DPS2X_BUILD_TEST=OFF -DPS2X_BUILD_STUDIO=OFF \
+            2>&1 | tee ios-report/recompiler-configure.log
+          cmake --build build-host-recomp --target ps2_recomp --parallel 3 2>&1 | tee ios-report/recompiler-build.log
+          test -x build-host-recomp/ps2xRecomp/ps2_recomp
+          file build-host-recomp/ps2xRecomp/ps2_recomp | tee ios-report/recompiler-architecture.txt
+      - name: Optional desktop ARM64 runtime compile
+        id: runtime
+        if: ${{ inputs.full_engine_checks == true }}
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          cmake -S third_party/PS2Recomp -B build-host-runtime -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_SYSTEM_PROCESSOR=arm64 \
+            -DPS2X_BUILD_RECOMP=OFF -DPS2X_BUILD_RUNTIME=ON \
+            -DPS2X_BUILD_ANALYZER=OFF -DPS2X_BUILD_TEST=OFF -DPS2X_BUILD_STUDIO=OFF \
+            -DPS2X_ENABLE_FFMPEG=OFF -DPS2X_ENABLE_DEBUG_UI=OFF \
+            -DPS2X_ENABLE_SCCACHE=OFF 2>&1 | tee ios-report/runtime-configure.log
+          cmake --build build-host-runtime --target ps2_runtime --parallel 3 2>&1 | tee ios-report/runtime-build.log
+      - name: Summarize component results
+        if: always()
+        env:
+          IOP: ${{ steps.iop.outcome }}
+          RECOMP: ${{ steps.recompiler.outcome }}
+          RUNTIME: ${{ steps.runtime.outcome }}
+        run: |
+          mkdir -p ios-report
+          {
+            echo "iPhone IOP static library: $IOP"
+            echo "Host static recompiler: $RECOMP"
+            echo "Optional macOS ARM64 runtime: $RUNTIME"
+            echo "No game ELF, generated game code, playable IPA or gameplay tested."
+          } | tee ios-report/result.txt | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Upload component reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: F1-06-iOS-v0.2.0-components
+          path: ios-report/
+          if-no-files-found: warn
+      - name: Enforce component results
+        if: always()
+        env:
+          IOP: ${{ steps.iop.outcome }}
+          RECOMP: ${{ steps.recompiler.outcome }}
+          RUNTIME: ${{ steps.runtime.outcome }}
+        run: |
+          test "$IOP" = success
+          test "$RECOMP" = success
+          test "$RUNTIME" = success || test "$RUNTIME" = skipped
