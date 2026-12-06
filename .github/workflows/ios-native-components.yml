@@ -1,4 +1,4 @@
-name: F1-06-iOS v0.3.4 - Core runtime compatibility
+name: F1-06-iOS v0.3.5 - Core runtime compatibility
 on:
   workflow_dispatch:
     inputs:
@@ -141,6 +141,7 @@ jobs:
               s = s.replace("#include <intrin.h>", "#include <sse2neon.h>")
               s = s.replace("__forceinline", "inline __attribute__((always_inline))")
               s = s.replace("__declspec(noinline)", "__attribute__((noinline))")
+              s = s.replace("__rdtsc()", "_rdtsc()")
               s = "#if defined(USE_SSE2NEON)\n#include <sse2neon.h>\n#endif\n" + s
               p.write_text(s)
           print("ARM SIMD headers, compiler attributes and no-JIT selection adapted")
@@ -177,7 +178,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: F1-06-iOS-v0.3.4-components
+          name: F1-06-iOS-v0.3.5-components
           path: ios-report/
           if-no-files-found: warn
       - name: Enforce component results
