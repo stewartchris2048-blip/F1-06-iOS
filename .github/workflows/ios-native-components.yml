@@ -1,11 +1,11 @@
-name: F1-06-iOS v0.2.1 - Native components
+name: F1-06-iOS v0.3.0 - Core runtime compatibility
 on:
   workflow_dispatch:
     inputs:
       full_engine_checks:
-        description: Also attempt desktop ARM64 runtime compilation
+        description: Compile the patched desktop ARM64 runtime
         type: boolean
-        default: false
+        default: true
   push:
     paths:
       - '.github/workflows/ios-native-components.yml'
@@ -89,9 +89,9 @@ jobs:
           cmake --build build-host-recomp --target ps2_recomp --parallel 3 2>&1 | tee ios-report/recompiler-build.log
           test -x build-host-recomp/ps2xRecomp/ps2_recomp
           file build-host-recomp/ps2xRecomp/ps2_recomp | tee ios-report/recompiler-architecture.txt
-      - name: Optional desktop ARM64 runtime compile
+      - name: Desktop ARM64 core runtime compile
         id: runtime
-        if: ${{ inputs.full_engine_checks == true }}
+        if: ${{ github.event_name == 'push' || inputs.full_engine_checks == true }}
         continue-on-error: true
         run: |
           set -euo pipefail
@@ -114,14 +114,14 @@ jobs:
           {
             echo "iPhone IOP static library: $IOP"
             echo "Host static recompiler: $RECOMP"
-            echo "Optional macOS ARM64 runtime: $RUNTIME"
+            echo "macOS ARM64 core runtime: $RUNTIME"
             echo "No game ELF, generated game code, playable IPA or gameplay tested."
           } | tee ios-report/result.txt | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Upload component reports
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: F1-06-iOS-v0.2.1-components
+          name: F1-06-iOS-v0.3.0-components
           path: ios-report/
           if-no-files-found: warn
       - name: Enforce component results
