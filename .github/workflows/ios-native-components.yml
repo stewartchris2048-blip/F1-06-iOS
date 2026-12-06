@@ -1,4 +1,4 @@
-name: F1-06-iOS v0.4.2 - iPhone SDK runtime compilation
+name: F1-06-iOS v0.4.3 - iPhone SDK runtime compilation
 on:
   workflow_dispatch:
     inputs:
@@ -188,6 +188,10 @@ jobs:
           a = s.index(audio_begin)
           b = s.index(audio_end, a) + len(audio_end)
           s = s[:a] + '    if(NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")\n' + s[a:b] + "\n    endif()" + s[b:]
+          # iOS CMake defaults executables to application bundles.
+          install_begin = "install(TARGETS ps2_runtime ps2EntryRunner"
+          assert s.count(install_begin) == 1, "Unexpected runtime install rule"
+          s = s.replace(install_begin, install_begin + "\n    BUNDLE DESTINATION .", 1)
           p.write_text(s)
           PY
           test -f "$PWD/build-host-runtime/_deps/raylib-src/src/raylib.h"
@@ -227,7 +231,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: F1-06-iOS-v0.4.2-components
+          name: F1-06-iOS-v0.4.3-components
           path: ios-report/
           if-no-files-found: warn
       - name: Enforce component results
