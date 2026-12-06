@@ -1,4 +1,4 @@
-name: F1-06-iOS v0.7.0 - Local disc validation and IOP CPU probe
+name: F1-06-iOS v0.7.1 - Local Games folder and picker fallback
 on:
   workflow_dispatch:
     inputs:
@@ -465,6 +465,8 @@ jobs:
           @property(nonatomic,strong) MTKView *metalView;
           @property(nonatomic,strong) UILabel *importStatus;
           @property(nonatomic,strong) UIButton *importButton;
+          @property(nonatomic,strong) UIButton *scanButton;
+          @property(nonatomic,strong) NSURL *gamesDirectory;
           @end
           @implementation ProbeController
           - (void)viewDidLoad {
@@ -485,7 +487,7 @@ jobs:
               title.numberOfLines = 0;
               [stack addArrangedSubview:title];
               UILabel *sub = [[UILabel alloc] init];
-              sub.text = @"v0.7.0  •  GAME FILE / CPU PROBE";
+              sub.text = @"v0.7.1  •  GAME FILE / CPU PROBE";
               sub.textColor = UIColor.systemTealColor;
               sub.font = [UIFont monospacedSystemFontOfSize:13 weight:UIFontWeightSemibold];
               sub.numberOfLines = 0;
@@ -495,7 +497,24 @@ jobs:
               [self.importButton setTitle:@"SELECT F1 06 ISO OR ELF" forState:UIControlStateNormal];
               [self.importButton addTarget:self action:@selector(selectGame:) forControlEvents:UIControlEventTouchUpInside];
               [stack addArrangedSubview:self.importButton];
-              self.importStatus=[self makeStatus:@"Select your own PAL PS2 disc image (.iso) or SCES_539.50 executable. Read-only; no upload or full-disc copy."];
+              self.scanButton=[UIButton buttonWithType:UIButtonTypeSystem];
+              [self.scanButton setTitle:@"SCAN LOCAL GAMES FOLDER" forState:UIControlStateNormal];
+              [self.scanButton addTarget:self action:@selector(scanGames:) forControlEvents:UIControlEventTouchUpInside];
+              [stack addArrangedSubview:self.scanButton];
+              self.importStatus=[self makeStatus:@"Open Files > On My iPhone > F1-06 Probe > Games. Copy your own PAL ISO or SCES_539.50 there, then tap Scan Local Games Folder."];
+              NSURL *docs=[NSFileManager.defaultManager URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask].firstObject;
+              NSError *folderError=nil;
+              if(docs) {
+                  for(NSString *name in @[@"Games",@"Mods",@"Saves",@"Logs"]) {
+                      NSURL *folder=[docs URLByAppendingPathComponent:name isDirectory:YES];
+                      if(![NSFileManager.defaultManager createDirectoryAtURL:folder withIntermediateDirectories:YES attributes:nil error:&folderError]) {
+                          self.importStatus.text=[NSString stringWithFormat:@"FAIL creating %@: %@",name,folderError.localizedDescription];
+                          break;
+                      }
+                      if([name isEqualToString:@"Games"]) self.gamesDirectory=folder;
+                  }
+              }
+              self.scanButton.enabled=self.gamesDirectory!=nil;
               [stack addArrangedSubview:self.importStatus];
               UILabel *graphics=[self makeStatus:@"Graphics: initializing"];
               [stack addArrangedSubview:graphics];
@@ -543,15 +562,55 @@ jobs:
               ]];
           }
           - (void)selectGame:(UIButton *)sender {
-              UIDocumentPickerViewController *picker=[[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[UTTypeItem] asCopy:NO];
+              self.importStatus.text=@"Opening Files picker... If it does not appear, use Scan Local Games Folder.";
+              if(self.presentedViewController) {
+                  self.importStatus.text=@"Another panel is already open. Close it and retry, or scan the local folder.";
+                  return;
+              }
+              UIDocumentPickerViewController *picker=[[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[UTTypeData, UTTypeItem] asCopy:NO];
               picker.delegate=self;
               picker.allowsMultipleSelection=NO;
+              picker.modalPresentationStyle=UIModalPresentationFullScreen;
+              if(self.gamesDirectory) picker.directoryURL=self.gamesDirectory;
               [self presentViewController:picker animated:YES completion:nil];
           }
+          - (void)documentPickerWasCancelled:(UIDocumentPickerViewController *)controller {
+              self.importStatus.text=@"Picker closed. You can copy your ISO to Files > On My iPhone > F1-06 Probe > Games and scan it instead.";
+          }
           - (void)documentPicker:(UIDocumentPickerViewController *)controller didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
-              NSURL *url=urls.firstObject;
+              if(urls.firstObject) [self inspectGameURL:urls.firstObject];
+          }
+          - (void)scanGames:(UIButton *)sender {
+              if(!self.gamesDirectory) { self.importStatus.text=@"FAIL Games folder unavailable"; return; }
+              NSError *error=nil;
+              NSArray<NSURL *> *items=[NSFileManager.defaultManager contentsOfDirectoryAtURL:self.gamesDirectory includingPropertiesForKeys:@[NSURLIsRegularFileKey] options:NSDirectoryEnumerationSkipsHiddenFiles error:&error];
+              if(!items) { self.importStatus.text=[NSString stringWithFormat:@"FAIL Folder scan: %@",error.localizedDescription]; return; }
+              NSMutableArray<NSURL *> *matches=[NSMutableArray array];
+              for(NSURL *url in items) {
+                  NSNumber *regular=nil;
+                  [url getResourceValue:&regular forKey:NSURLIsRegularFileKey error:nil];
+                  if(!regular.boolValue) continue;
+                  NSString *ext=url.pathExtension.lowercaseString;
+                  if([ext isEqualToString:@"iso"] || [ext isEqualToString:@"elf"] || [url.lastPathComponent caseInsensitiveCompare:@"SCES_539.50"]==NSOrderedSame)
+                      [matches addObject:url];
+              }
+              if(matches.count==0) {
+                  self.importStatus.text=@"No ISO or ELF found. In Files, copy your own PAL ISO into On My iPhone > F1-06 Probe > Games. Then return here and tap Scan.";
+                  return;
+              }
+              if(matches.count==1) { [self inspectGameURL:matches.firstObject]; return; }
+              UIAlertController *choice=[UIAlertController alertControllerWithTitle:@"Choose local game" message:@"Select the file to validate." preferredStyle:UIAlertControllerStyleAlert];
+              for(NSURL *url in matches) {
+                  __weak ProbeController *weakSelf=self;
+                  [choice addAction:[UIAlertAction actionWithTitle:url.lastPathComponent style:UIAlertActionStyleDefault handler:^(UIAlertAction *action){ [weakSelf inspectGameURL:url]; }]];
+              }
+              [choice addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+              [self presentViewController:choice animated:YES completion:nil];
+          }
+          - (void)inspectGameURL:(NSURL *)url {
               if(!url) return;
               self.importButton.enabled=NO;
+              self.scanButton.enabled=NO;
               self.importStatus.text=@"Reading selected file locally...";
               __weak ProbeController *weakSelf=self;
               dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
@@ -572,6 +631,7 @@ jobs:
                           if(owner) {
                               owner.importStatus.text=result;
                               owner.importButton.enabled=YES;
+                              owner.scanButton.enabled=owner.gamesDirectory!=nil;
                           }
                       });
                   }
@@ -648,8 +708,9 @@ jobs:
           info = dict(CFBundleDevelopmentRegion='en', CFBundleDisplayName='F1-06 Probe',
               CFBundleExecutable='F106Probe', CFBundleIdentifier='com.f106ios.runtimeprobe',
               CFBundleInfoDictionaryVersion='6.0', CFBundleName='F106Probe', CFBundlePackageType='APPL',
-              CFBundleShortVersionString='0.7.0', CFBundleVersion='3', MinimumOSVersion='16.0',
+              CFBundleShortVersionString='0.7.1', CFBundleVersion='4', MinimumOSVersion='16.0',
               CFBundleSupportedPlatforms=['iPhoneOS'], LSRequiresIPhoneOS=True, UIDeviceFamily=[1,2],
+              UIFileSharingEnabled=True, LSSupportsOpeningDocumentsInPlace=True,
               UILaunchScreen={}, UISupportedInterfaceOrientations=['UIInterfaceOrientationPortrait','UIInterfaceOrientationLandscapeLeft','UIInterfaceOrientationLandscapeRight'],
               UIApplicationSceneManifest=dict(UIApplicationSupportsMultipleScenes=False,
                   UISceneConfigurations={'UIWindowSceneSessionRoleApplication':[dict(UISceneConfigurationName='Default Configuration', UISceneDelegateClassName='ProbeSceneDelegate')]}))
@@ -664,14 +725,14 @@ jobs:
           grep -F 'ps2x::audio::backendOrder' ios-report/probe-symbols.txt
           grep -F 'GSMem::WriteCT32' ios-report/probe-symbols.txt
           grep -F 'GSMem::ReadCT32' ios-report/probe-symbols.txt
-          (cd probe-build && zip -q -r ../F1-06-iOS-v0.7.0-Probe-unsigned.ipa Payload)
-          unzip -t F1-06-iOS-v0.7.0-Probe-unsigned.ipa
+          (cd probe-build && zip -q -r ../F1-06-iOS-v0.7.1-Probe-unsigned.ipa Payload)
+          unzip -t F1-06-iOS-v0.7.1-Probe-unsigned.ipa
       - name: Upload unsigned native probe IPA
         if: ${{ steps.probe.outcome == 'success' }}
         uses: actions/upload-artifact@v4
         with:
-          name: F1-06-iOS-v0.7.0-Probe-unsigned
-          path: F1-06-iOS-v0.7.0-Probe-unsigned.ipa
+          name: F1-06-iOS-v0.7.1-Probe-unsigned
+          path: F1-06-iOS-v0.7.1-Probe-unsigned.ipa
           if-no-files-found: error
       - name: Summarize component results
         if: always()
@@ -695,7 +756,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: F1-06-iOS-v0.7.0-components
+          name: F1-06-iOS-v0.7.1-components
           path: ios-report/
           if-no-files-found: warn
       - name: Enforce component results
