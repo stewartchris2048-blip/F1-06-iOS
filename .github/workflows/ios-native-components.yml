@@ -1,4 +1,4 @@
-name: F1-06-iOS v0.6.0 - GS VRAM Metal and audio probe
+name: F1-06-iOS v0.7.0 - Local disc validation and IOP CPU probe
 on:
   workflow_dispatch:
     inputs:
@@ -224,6 +224,13 @@ jobs:
           #import <MetalKit/MetalKit.h>
           #import <AVFoundation/AVFoundation.h>
           #import <GameController/GameController.h>
+          #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+          #import <CommonCrypto/CommonDigest.h>
+          #include <fstream>
+          #include <string>
+          #include <algorithm>
+          #include <stdexcept>
+          #include "emulator/core/iop_cpu.h"
           #include "runtime/gs/ps2_gs_memory.h"
           #include <vector>
           #include <cmath>
@@ -231,6 +238,102 @@ jobs:
           #include "emulator/core/iop_memory.h"
           #include "ps2_audio_sistema.h"
           #include <exception>
+          
+          // Read only a bounded span; the disc itself is never copied or mapped into RAM.
+          namespace Import {
+          using Bytes=std::vector<uint8_t>;
+          static uint16_t u16(const Bytes &b,size_t p) { return uint16_t(b.at(p)) | (uint16_t(b.at(p+1))<<8); }
+          static uint32_t u32(const Bytes &b,size_t p) { return uint32_t(u16(b,p)) | (uint32_t(u16(b,p+2))<<16); }
+          struct Reader {
+              std::ifstream in; uint64_t size=0;
+              explicit Reader(NSURL *url):in(url.fileSystemRepresentation,std::ios::binary) {
+                  if(!in) throw std::runtime_error("Cannot open selected file");
+                  in.seekg(0,std::ios::end); auto n=in.tellg();
+                  if(n<0) throw std::runtime_error("Cannot determine file size");
+                  size=uint64_t(n); in.seekg(0);
+              }
+              Bytes read(uint64_t off,size_t len) {
+                  if(off>size || len>size-off || len>4*1024*1024) throw std::runtime_error("Invalid or oversized file extent");
+                  Bytes b(len); in.clear(); in.seekg(off);
+                  if(len && !in.read(reinterpret_cast<char*>(b.data()),len)) throw std::runtime_error("Truncated file");
+                  return b;
+              }
+          };
+          struct Extent { uint64_t off=0,len=0; bool found=false; };
+          static std::string upper(std::string n) {
+              for(char &c:n) if(c>='a' && c<='z') c-=32; return n;
+          }
+          static Extent findRoot(Reader &r,const Bytes &root,const std::string &wanted) {
+              uint64_t off=uint64_t(u32(root,158))*2048, len=u32(root,166);
+              if(!len || len>4*1024*1024) throw std::runtime_error("Unsupported ISO root directory size");
+              Bytes dir=r.read(off,size_t(len));
+              for(size_t p=0;p<dir.size();) {
+                  unsigned n=dir[p];
+                  if(!n) { p=(p/2048+1)*2048; continue; }
+                  if(n<34 || p+n>dir.size() || 33u+dir[p+32]>n) throw std::runtime_error("Invalid ISO directory record");
+                  std::string name(reinterpret_cast<const char*>(dir.data()+p+33),dir[p+32]);
+                  name=name.substr(0,name.find(';'));
+                  if(upper(name)==wanted && !(dir[p+25]&2)) {
+                      if(dir[p+25]&0x80) throw std::runtime_error("Multi-extent boot file is unsupported");
+                      uint64_t pos=(uint64_t(u32(dir,p+2))+dir[p+1])*2048, count=u32(dir,p+10);
+                      if(pos>r.size || count>r.size-pos) throw std::runtime_error("ISO extent outside image");
+                      return {pos,count,true};
+                  }
+                  p+=n;
+              }
+              return {};
+          }
+          static bool elfMagic(const Bytes &b) {
+              return b.size()>=4 && b[0]==0x7f && b[1]=='E' && b[2]=='L' && b[3]=='F';
+          }
+          static NSString *validateElf(Reader &r,Extent e, bool named, bool disc) {
+              if(!e.found || e.len<52 || e.len>64*1024*1024) throw std::runtime_error("Missing or unsupported ELF size");
+              Bytes h=r.read(e.off,52);
+              if(!elfMagic(h) || h[4]!=1 || h[5]!=1 || h[6]!=1 || u16(h,16)!=2 || u16(h,18)!=8)
+                  throw std::runtime_error("Not a little-endian executable MIPS ELF32");
+              uint32_t entry=u32(h,24), phoff=u32(h,28); uint16_t phsize=u16(h,42), count=u16(h,44);
+              if(phsize<32 || !count || count>1024 || uint64_t(phoff)+uint64_t(phsize)*count>e.len)
+                  throw std::runtime_error("Invalid ELF program header table");
+              Bytes ph=r.read(e.off+phoff,size_t(phsize)*count);
+              bool executable=false;
+              for(unsigned i=0;i<count;++i) {
+                  size_t p=size_t(i)*phsize;
+                  if(u32(ph,p)!=1) continue;
+                  uint32_t pos=u32(ph,p+4),va=u32(ph,p+8),fs=u32(ph,p+16),ms=u32(ph,p+20),flags=u32(ph,p+24);
+                  if(fs>ms || uint64_t(pos)+fs>e.len) throw std::runtime_error("Invalid ELF load segment");
+                  if((flags&1) && uint64_t(entry)>=va && uint64_t(entry)<uint64_t(va)+ms) executable=true;
+              }
+              if(!executable) throw std::runtime_error("ELF entry is outside executable load segments");
+              CC_SHA256_CTX ctx; CC_SHA256_Init(&ctx);
+              for(uint64_t p=0;p<e.len;) {
+                  size_t n=size_t(std::min<uint64_t>(1024*1024,e.len-p));
+                  Bytes chunk=r.read(e.off+p,n); CC_SHA256_Update(&ctx,chunk.data(),(CC_LONG)n); p+=n;
+              }
+              unsigned char digest[CC_SHA256_DIGEST_LENGTH]; CC_SHA256_Final(digest,&ctx);
+              NSMutableString *sha=[NSMutableString string]; for(unsigned char v:digest) [sha appendFormat:@"%02x",(unsigned)v];
+              NSString *identity=named ? @"PAL serial candidate: SCES-53950" : @"ELF valid; expected PAL filename not found";
+              NSString *mode=disc ? @"ISO9660 / SYSTEM.CNF BOOT2 matched" : @"Standalone ELF (disc assets not validated)";
+              return [NSString stringWithFormat:@"PASS %@\n%@\nPASS MIPS ELF32 headers\nEntry: 0x%08x\nELF: %llu bytes\nSHA-256: %@\nExact build hash not yet verified. Not bootable until AOT recompilation.",mode,identity,entry,(unsigned long long)e.len,sha];
+          }
+          static NSString *inspect(NSURL *url) {
+              Reader r(url);
+              if(r.size<52) throw std::runtime_error("File too small");
+              auto first=r.read(0,52);
+              if(elfMagic(first)) return validateElf(r,{0,r.size,true},[url.lastPathComponent caseInsensitiveCompare:@"SCES_539.50"]==NSOrderedSame,false);
+              if(r.size<17*2048) throw std::runtime_error("Not an ELF or ISO9660 disc");
+              Bytes pvd=r.read(16*2048,2048);
+              if(pvd[0]!=1 || std::string(reinterpret_cast<const char*>(pvd.data()+1),5)!="CD001" || pvd[156]<34 || (pvd[181]&2)==0 || pvd[157]!=0)
+                  throw std::runtime_error("Expected raw 2048-byte-sector ISO9660 image");
+              Extent cnf=findRoot(r,pvd,"SYSTEM.CNF"), elf=findRoot(r,pvd,"SCES_539.50");
+              if(!cnf.found || cnf.len>65536 || !elf.found) throw std::runtime_error("Expected PAL SCES-53950 disc files not found");
+              Bytes raw=r.read(cnf.off,size_t(cnf.len));
+              NSString *config=[[NSString alloc] initWithBytes:raw.data() length:raw.size() encoding:NSISOLatin1StringEncoding];
+              NSRegularExpression *rx=[NSRegularExpression regularExpressionWithPattern:@"(?im)^\\s*BOOT2\\s*=\\s*cdrom0?:[\\\\/]?SCES_539\\.50(?:;1)?\\s*$" options:0 error:nil];
+              if(!config || ![rx firstMatchInString:config options:0 range:NSMakeRange(0,config.length)])
+                  throw std::runtime_error("SYSTEM.CNF BOOT2 is not SCES_539.50");
+              return validateElf(r,elf,true,true);
+          }
+          }
           
           static NSString *RunChecks() {
               @autoreleasepool {
@@ -246,6 +349,14 @@ jobs:
                       [lines addObject:memoryOK ? @"PASS  Original IOP RAM read/write" : @"FAIL  Original IOP RAM read/write"];
                       ram.reset();
                       [lines addObject:ram.read32(0x1000u) == 0 ? @"PASS  IOP memory reset" : @"FAIL  IOP memory reset"];
+                  detail::IopCpuState cpu{};
+                  cpu.pc=0x1000u;
+                  ram.write32(0x1000u,0x24080007u); // addiu t0,zero,7
+                  ram.write32(0x1004u,0x25090005u); // addiu t1,t0,5
+                  ram.write32(0x1008u,0x01095021u); // addu t2,t0,t1
+                  detail::IopCpuCore core(ram);
+                  bool stepOK=core.executeInstruction(cpu) && core.executeInstruction(cpu) && core.executeInstruction(cpu);
+                  [lines addObject:stepOK && cpu.gpr[10]==19u && cpu.pc==0x100cu ? @"PASS Original IOP CPU arithmetic" : @"FAIL Original IOP CPU arithmetic"];
                       const auto order = ps2x::audio::backendOrder(nullptr, false);
                       [lines addObject:order.valid && order.order.size() == 1 && order.order[0].empty() ? @"PASS  Core runtime audio selection logic" : @"FAIL  Core runtime audio selection logic"];
                   } catch (const std::exception &e) {
@@ -346,12 +457,14 @@ jobs:
               [cb commit];
           }
           @end
-          @interface ProbeController : UIViewController<AVAudioPlayerDelegate>
+          @interface ProbeController : UIViewController<AVAudioPlayerDelegate,UIDocumentPickerDelegate>
           @property(nonatomic,strong) ProbeRenderer *renderer;
           @property(nonatomic,strong) AVAudioPlayer *player;
           @property(nonatomic,strong) UILabel *audioStatus;
           @property(nonatomic,strong) UILabel *inputStatus;
           @property(nonatomic,strong) MTKView *metalView;
+          @property(nonatomic,strong) UILabel *importStatus;
+          @property(nonatomic,strong) UIButton *importButton;
           @end
           @implementation ProbeController
           - (void)viewDidLoad {
@@ -372,11 +485,18 @@ jobs:
               title.numberOfLines = 0;
               [stack addArrangedSubview:title];
               UILabel *sub = [[UILabel alloc] init];
-              sub.text = @"v0.6.0  •  GRAPHICS / AUDIO PROBE";
+              sub.text = @"v0.7.0  •  GAME FILE / CPU PROBE";
               sub.textColor = UIColor.systemTealColor;
               sub.font = [UIFont monospacedSystemFontOfSize:13 weight:UIFontWeightSemibold];
               sub.numberOfLines = 0;
               [stack addArrangedSubview:sub];
+              [stack addArrangedSubview:[self makeStatus:@"GAME FILE CHECK / LOCAL ONLY"]];
+              self.importButton=[UIButton buttonWithType:UIButtonTypeSystem];
+              [self.importButton setTitle:@"SELECT F1 06 ISO OR ELF" forState:UIControlStateNormal];
+              [self.importButton addTarget:self action:@selector(selectGame:) forControlEvents:UIControlEventTouchUpInside];
+              [stack addArrangedSubview:self.importButton];
+              self.importStatus=[self makeStatus:@"Select your own PAL PS2 disc image (.iso) or SCES_539.50 executable. Read-only; no upload or full-disc copy."];
+              [stack addArrangedSubview:self.importStatus];
               UILabel *graphics=[self makeStatus:@"Graphics: initializing"];
               [stack addArrangedSubview:graphics];
               self.metalView=[[MTKView alloc] initWithFrame:CGRectZero device:MTLCreateSystemDefaultDevice()];
@@ -421,6 +541,41 @@ jobs:
                   [stack.bottomAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.bottomAnchor constant:-30],
                   [stack.widthAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.widthAnchor constant:-48]
               ]];
+          }
+          - (void)selectGame:(UIButton *)sender {
+              UIDocumentPickerViewController *picker=[[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[UTTypeItem] asCopy:NO];
+              picker.delegate=self;
+              picker.allowsMultipleSelection=NO;
+              [self presentViewController:picker animated:YES completion:nil];
+          }
+          - (void)documentPicker:(UIDocumentPickerViewController *)controller didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
+              NSURL *url=urls.firstObject;
+              if(!url) return;
+              self.importButton.enabled=NO;
+              self.importStatus.text=@"Reading selected file locally...";
+              __weak ProbeController *weakSelf=self;
+              dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
+                  @autoreleasepool {
+                      BOOL access=[url startAccessingSecurityScopedResource];
+                      __block NSString *result=nil;
+                      NSError *error=nil;
+                      NSFileCoordinator *coord=[[NSFileCoordinator alloc] initWithFilePresenter:nil];
+                      [coord coordinateReadingItemAtURL:url options:0 error:&error byAccessor:^(NSURL *actual) {
+                          try { result=Import::inspect(actual); }
+                          catch(const std::exception &e) { result=[NSString stringWithFormat:@"FAIL  %s",e.what()]; }
+                          catch(...) { result=@"FAIL Unexpected file error"; }
+                      }];
+                      if(access) [url stopAccessingSecurityScopedResource];
+                      if(!result) result=[NSString stringWithFormat:@"FAIL File access: %@",error.localizedDescription ?: @"unknown error"];
+                      dispatch_async(dispatch_get_main_queue(), ^{
+                          ProbeController *owner=weakSelf;
+                          if(owner) {
+                              owner.importStatus.text=result;
+                              owner.importButton.enabled=YES;
+                          }
+                      });
+                  }
+              });
           }
           - (UILabel *)makeStatus:(NSString *)text {
               UILabel *l=[UILabel new]; l.text=text; l.textColor=UIColor.whiteColor;
@@ -480,7 +635,7 @@ jobs:
           app=probe-build/Payload/F106Probe.app
           xcrun --sdk iphoneos clang++ -arch arm64 -isysroot "$sdk" -miphoneos-version-min=16.0 \
             probe-build/probe.o build-ios-runtime/ps2xRuntime/libps2_runtime.a build-ios-iop/libps2_iop.a \
-            -framework UIKit -framework Foundation -framework Metal -framework MetalKit -framework CoreGraphics -framework AVFoundation -framework GameController \
+            -framework UIKit -framework Foundation -framework Metal -framework MetalKit -framework CoreGraphics -framework AVFoundation -framework GameController -framework UniformTypeIdentifiers \
             -Wl,-map,ios-report/probe-link-map.txt -o "$app/F106Probe" 2>&1 | tee ios-report/probe-link.log
           python3 - <<'PY'
           import plistlib
@@ -493,7 +648,7 @@ jobs:
           info = dict(CFBundleDevelopmentRegion='en', CFBundleDisplayName='F1-06 Probe',
               CFBundleExecutable='F106Probe', CFBundleIdentifier='com.f106ios.runtimeprobe',
               CFBundleInfoDictionaryVersion='6.0', CFBundleName='F106Probe', CFBundlePackageType='APPL',
-              CFBundleShortVersionString='0.6.0', CFBundleVersion='2', MinimumOSVersion='16.0',
+              CFBundleShortVersionString='0.7.0', CFBundleVersion='3', MinimumOSVersion='16.0',
               CFBundleSupportedPlatforms=['iPhoneOS'], LSRequiresIPhoneOS=True, UIDeviceFamily=[1,2],
               UILaunchScreen={}, UISupportedInterfaceOrientations=['UIInterfaceOrientationPortrait','UIInterfaceOrientationLandscapeLeft','UIInterfaceOrientationLandscapeRight'],
               UIApplicationSceneManifest=dict(UIApplicationSupportsMultipleScenes=False,
@@ -509,14 +664,14 @@ jobs:
           grep -F 'ps2x::audio::backendOrder' ios-report/probe-symbols.txt
           grep -F 'GSMem::WriteCT32' ios-report/probe-symbols.txt
           grep -F 'GSMem::ReadCT32' ios-report/probe-symbols.txt
-          (cd probe-build && zip -q -r ../F1-06-iOS-v0.6.0-Probe-unsigned.ipa Payload)
-          unzip -t F1-06-iOS-v0.6.0-Probe-unsigned.ipa
+          (cd probe-build && zip -q -r ../F1-06-iOS-v0.7.0-Probe-unsigned.ipa Payload)
+          unzip -t F1-06-iOS-v0.7.0-Probe-unsigned.ipa
       - name: Upload unsigned native probe IPA
         if: ${{ steps.probe.outcome == 'success' }}
         uses: actions/upload-artifact@v4
         with:
-          name: F1-06-iOS-v0.6.0-Probe-unsigned
-          path: F1-06-iOS-v0.6.0-Probe-unsigned.ipa
+          name: F1-06-iOS-v0.7.0-Probe-unsigned
+          path: F1-06-iOS-v0.7.0-Probe-unsigned.ipa
           if-no-files-found: error
       - name: Summarize component results
         if: always()
@@ -540,7 +695,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: F1-06-iOS-v0.6.0-components
+          name: F1-06-iOS-v0.7.0-components
           path: ios-report/
           if-no-files-found: warn
       - name: Enforce component results
