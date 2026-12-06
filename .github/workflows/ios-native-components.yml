@@ -1,4 +1,4 @@
-name: F1-06-iOS v0.15.0 - Expanded EE startup and dependency caching
+name: F1-06-iOS v0.16.0 - EE shift state and extended boot probe
 on:
   workflow_dispatch:
     inputs:
@@ -11,6 +11,9 @@ on:
       - '.github/workflows/ios-native-components.yml'
 permissions:
   contents: read
+concurrency:
+  group: f106-ios-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   native-components:
     runs-on: macos-15
@@ -516,17 +519,19 @@ jobs:
                   for(unsigned i=1;i<32;++i) g[i]={0x1122334455667788ull,0x8877665544332211ull};
                   for(unsigned i=0;i<32;++i) f[i]=0xffffffffu;
                   uint64_t hi[2]={1,1},lo[2]={1,1};
-                  uint32_t pc=entry,executed=0,stopWord=0;
+                  uint32_t pc=entry,executed=0,stopWord=0,shiftBytes=0;
+                  uint32_t recentPC[32]={},recentWord[32]={},fetchCount=0;
                   bool delay=false, prefixOK=false;
                   uint32_t target=0;
                   NSMutableString *trace=[NSMutableString string];
                   NSString *reason=@"instruction budget";
                   auto sx=[](uint32_t v)->uint64_t { return uint64_t(int64_t(int32_t(v))); };
                   auto put=[&](unsigned r,uint64_t v){ if(r) g[r].lo=v; };
-                  for(unsigned step=0;step<100000;++step) {
+                  for(unsigned step=0;step<1000000;++step) {
                       if(pc>ramSize-4 || (pc&3)) { reason=@"PC outside aligned EE RAM"; break; }
                       uint32_t w=u32(ee,pc), op=w>>26,rs=(w>>21)&31,rt=(w>>16)&31,rd=(w>>11)&31,sa=(w>>6)&31,fn=w&63;
                       stopWord=w;
+                      recentPC[fetchCount%32]=pc; recentWord[fetchCount%32]=w; ++fetchCount;
                       if(step<96) [trace appendFormat:@"0x%08x: 0x%08x%@\n",pc,w,delay?@" [delay]":@""];
                       bool branch=false,taken=false,likely=false,link=false;
                       uint32_t dest=pc+4+uint32_t(int32_t(int16_t(w))*4);
@@ -551,6 +556,17 @@ jobs:
                           unsigned bank=op==0x1c?1:0;if(fn==0x11) hi[bank]=x;else lo[bank]=x;
                       } else if(op==0x11 && rs==4 && (w&0x7ffu)==0) f[rd]=uint32_t(y);
                       else if(op==0x11 && rs==0 && (w&0x7ffu)==0) put(rt,sx(f[rd]));
+                      else if(op==1 && rt==24) shiftBytes=(uint32_t(x)^w)&15;
+                      else if(op==1 && rt==25) shiftBytes=((uint32_t(x)^w)&7)*2;
+                      else if(op==0x1e || op==0x1f) {
+                          uint32_t addr=(uint32_t(x)+imm)&~15u;
+                          if(addr>ramSize-16) {reason=@"quadword outside EE RAM";break;}
+                          if(op==0x1f) {
+                              for(unsigned i=0;i<8;++i) {ee[addr+i]=uint8_t(y>>(i*8));ee[addr+8+i]=uint8_t(g[rt].hi>>(i*8));}
+                          } else if(rt) {
+                              Reg v={};for(unsigned i=0;i<8;++i) {v.lo|=uint64_t(ee[addr+i])<<(i*8);v.hi|=uint64_t(ee[addr+8+i])<<(i*8);}g[rt]=v;
+                          }
+                      }
                       else if(op==0) {
                           switch(fn) {
                           case 0:put(rd,sx(uint32_t(y)<<sa));break;
@@ -559,6 +575,12 @@ jobs:
                           case 4:put(rd,sx(uint32_t(y)<<(x&31)));break;
                           case 6:put(rd,sx(uint32_t(y)>>(x&31)));break;
                           case 7:put(rd,sx(uint32_t(int32_t(y)>>(x&31))));break;
+                          case 0x0a:if(y==0) put(rd,x);break;
+                          case 0x0b:if(y!=0) put(rd,x);break;
+                          case 0x0f:break; // SYNC: this isolated RAM model is single threaded.
+                          case 0x28:put(rd,shiftBytes);break;
+                          case 0x29:shiftBytes=uint32_t(x);break;
+                          case 0x0c:reason=[NSString stringWithFormat:@"EE syscall v1=0x%08x a0=0x%08x a1=0x%08x",uint32_t(g[3].lo),uint32_t(g[4].lo),uint32_t(g[5].lo)];ok=false;break;
                           case 0x10:put(rd,hi[0]);break;case 0x12:put(rd,lo[0]);break;
                           case 0x21:put(rd,sx(uint32_t(x)+uint32_t(y)));break;
                           case 0x23:put(rd,sx(uint32_t(x)-uint32_t(y)));break;
@@ -590,7 +612,7 @@ jobs:
                               else if(op==0x23) put(rt,sx(uint32_t(v)));else put(rt,v);
                           }
                       } else ok=false;
-                      if(!ok) {reason=@"unsupported instruction";break;}
+                      if(!ok) {if(![reason hasPrefix:@"EE syscall"]) reason=@"unsupported instruction";break;}
                       g[0]={0,0};++executed;
                       if(executed==33) {
                           prefixOK=hi[0]==0 && hi[1]==0 && lo[0]==0 && lo[1]==0;
@@ -599,6 +621,12 @@ jobs:
                       if(delay) {pc=target;delay=false;} else pc+=4;
                   }
                   startupResult=[NSString stringWithFormat:@"%@ EE startup prefix (interpreted)\nRAM: 32 MiB / %u segments\nExecuted: %u\nStop PC: 0x%08x word=0x%08x\nStop reason: %@\nPending delay slot: %@\nHI/LO banks: %llu/%llu/%llu/%llu",prefixOK?@"PASS":@"FAIL",loaded,executed,pc,stopWord,reason,delay?@"YES":@"NO",(unsigned long long)hi[0],(unsigned long long)lo[0],(unsigned long long)hi[1],(unsigned long long)lo[1]];
+                  [trace appendString:@"Last fetched instructions:\n"];
+                  for(uint32_t i=fetchCount>32?fetchCount-32:0;i<fetchCount;++i)
+                      [trace appendFormat:@"0x%08x: 0x%08x\n",recentPC[i%32],recentWord[i%32]];
+                  [trace appendFormat:@"Shift state: %u\n",shiftBytes];
+                  for(unsigned i=0;i<32;++i)
+                      [trace appendFormat:@"GPR %u: %016llx:%016llx\n",i,(unsigned long long)g[i].hi,(unsigned long long)g[i].lo];
                   // Trace is written only to the report, not the diagnostic label.
                   startupResult=[startupResult stringByAppendingFormat:@"\nTrace (first 96 fetches):\n%@",trace];
               }
@@ -610,7 +638,7 @@ jobs:
                   return op==9 || (op>=10 && op<=15);
               };
               NSMutableString *details=[NSMutableString string];
-              NSMutableString *analysis=[NSMutableString stringWithFormat:@"F1-06 ELF analysis v0.15.0\nSHA-256: %@\nEntry: 0x%08x\n",sha,entry];
+              NSMutableString *analysis=[NSMutableString stringWithFormat:@"F1-06 ELF analysis v0.16.0\nSHA-256: %@\nEntry: 0x%08x\n",sha,entry];
               for(unsigned i=0;i<count;++i) {
                   size_t p=size_t(i)*phsize;
                   if(u32(ph,p)!=1 || !(u32(ph,p+24)&1)) continue;
@@ -853,7 +881,7 @@ jobs:
               title.numberOfLines = 0;
               [stack addArrangedSubview:title];
               UILabel *sub = [[UILabel alloc] init];
-              sub.text = @"v0.15.0  •  AOT / EXPANDED EE STARTUP";
+              sub.text = @"v0.16.0  •  AOT / BOOT PROBE";
               sub.textColor = UIColor.systemTealColor;
               sub.font = [UIFont monospacedSystemFontOfSize:13 weight:UIFontWeightSemibold];
               sub.numberOfLines = 0;
@@ -1079,7 +1107,7 @@ jobs:
           info = dict(CFBundleDevelopmentRegion='en', CFBundleDisplayName='F1-06 Probe',
               CFBundleExecutable='F106Probe', CFBundleIdentifier='com.f106ios.runtimeprobe',
               CFBundleInfoDictionaryVersion='6.0', CFBundleName='F106Probe', CFBundlePackageType='APPL',
-              CFBundleShortVersionString='0.15.0', CFBundleVersion='12', MinimumOSVersion='16.0',
+              CFBundleShortVersionString='0.16.0', CFBundleVersion='13', MinimumOSVersion='16.0',
               CFBundleSupportedPlatforms=['iPhoneOS'], LSRequiresIPhoneOS=True, UIDeviceFamily=[1,2],
               UIFileSharingEnabled=True, LSSupportsOpeningDocumentsInPlace=True,
               UILaunchScreen={}, UISupportedInterfaceOrientations=['UIInterfaceOrientationPortrait','UIInterfaceOrientationLandscapeLeft','UIInterfaceOrientationLandscapeRight'],
@@ -1098,14 +1126,14 @@ jobs:
           grep -F 'GSMem::ReadCT32' ios-report/probe-symbols.txt
           grep -F 'probe_return_42_0x100000' ios-report/probe-symbols.txt
           grep -F 'RunSyntheticAot' ios-report/probe-symbols.txt
-          (cd probe-build && zip -q -r ../F1-06-iOS-v0.15.0-Probe-unsigned.ipa Payload)
-          unzip -t F1-06-iOS-v0.15.0-Probe-unsigned.ipa
+          (cd probe-build && zip -q -r ../F1-06-iOS-v0.16.0-Probe-unsigned.ipa Payload)
+          unzip -t F1-06-iOS-v0.16.0-Probe-unsigned.ipa
       - name: Upload unsigned native probe IPA
         if: ${{ steps.probe.outcome == 'success' }}
         uses: actions/upload-artifact@v4
         with:
-          name: F1-06-iOS-v0.15.0-Probe-unsigned
-          path: F1-06-iOS-v0.15.0-Probe-unsigned.ipa
+          name: F1-06-iOS-v0.16.0-Probe-unsigned
+          path: F1-06-iOS-v0.16.0-Probe-unsigned.ipa
           if-no-files-found: error
       - name: Summarize component results
         if: always()
@@ -1137,7 +1165,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: F1-06-iOS-v0.15.0-components
+          name: F1-06-iOS-v0.16.0-components
           path: ios-report/
           if-no-files-found: warn
       - name: Enforce component results
