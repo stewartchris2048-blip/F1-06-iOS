@@ -1,4 +1,4 @@
-name: F1-06-iOS v0.7.1 - Local Games folder and picker fallback
+name: F1-06-iOS v0.8.0 - Synthetic static recompilation and ARM64 object test
 on:
   workflow_dispatch:
     inputs:
@@ -211,6 +211,68 @@ jobs:
           xcrun otool -l build-ios-runtime/ps2xRuntime/libps2_runtime.a > ios-report/ios-runtime-load-commands.txt
           grep -A4 LC_BUILD_VERSION ios-report/ios-runtime-load-commands.txt | head -n 20 || true
           cp build-ios-runtime/ps2xRuntime/libps2_runtime.a ios-report/
+      - name: Exercise static recompiler with original synthetic MIPS ELF
+        id: aot
+        if: ${{ steps.iosruntime.outcome == 'success' && steps.recompiler.outcome == 'success' }}
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import struct
+          root=Path("aot-probe")
+          root.mkdir(exist_ok=True)
+          (root/"generated").mkdir(exist_ok=True)
+          # Original synthetic test code only: return integer 42 from a MIPS function.
+          base=0x00100000
+          code=struct.pack("<III",0x2402002a,0x03e00008,0)
+          names=b"\0.text\0.symtab\0.strtab\0.shstrtab\0"
+          strings=b"\0probe_return_42\0"
+          symbols=bytes(16)+struct.pack("<IIIBBH",1,base,len(code),0x12,0,1)
+          text_off=0x1000
+          sym_off=text_off+len(code)
+          str_off=sym_off+len(symbols)
+          name_off=str_off+len(strings)
+          sh_off=(name_off+len(names)+3)&~3
+          header=struct.pack("<16sHHIIIIIHHHHHH",b"\x7fELF\x01\x01\x01"+bytes(9),2,8,1,base,52,sh_off,0x20924001,52,32,1,40,5,4)
+          ph=struct.pack("<IIIIIIII",1,text_off,base,base,len(code),len(code),5,0x1000)
+          def sh(name,typ,flags,addr,off,size,link=0,info=0,align=1,entsize=0):
+              return struct.pack("<IIIIIIIIII",names.index(name+b"\0"),typ,flags,addr,off,size,link,info,align,entsize)
+          data=header+ph
+          data=data.ljust(text_off,b"\0")+code+symbols+strings+names
+          data=data.ljust(sh_off,b"\0")+bytes(40)
+          data+=sh(b".text",1,6,base,text_off,len(code),align=4)
+          data+=sh(b".symtab",2,0,0,sym_off,len(symbols),3,1,4,16)
+          data+=sh(b".strtab",3,0,0,str_off,len(strings))
+          data+=sh(b".shstrtab",3,0,0,name_off,len(names))
+          (root/"probe.elf").write_bytes(data)
+          (root/"probe.toml").write_text('[general]\ninput = "aot-probe/probe.elf"\noutput = "aot-probe/generated/"\nghidra_output = ""\nsingle_file_output = false\npatch_syscalls = false\npatch_cop0 = true\npatch_cache = true\nstubs = []\nskip = []\n')
+          print("Synthetic ELF generated:",len(data),"bytes")
+          PY
+          file aot-probe/probe.elf | tee ios-report/aot-elf.txt
+          build-host-recomp/ps2xRecomp/ps2_recomp aot-probe/probe.toml 2>&1 | tee ios-report/aot-recompile.log
+          find aot-probe/generated -type f | sort | tee ios-report/aot-generated-files.txt
+          test -n "$(find aot-probe/generated -name '*.cpp' -print -quit)"
+          mkdir -p aot-probe/objects
+          sdk=$(xcrun --sdk iphoneos --show-sdk-path)
+          root="$PWD/third_party/PS2Recomp"
+          count=0
+          while IFS= read -r -d '' source; do
+            count=$((count+1))
+            echo "Compiling generated source: $source"
+            xcrun --sdk iphoneos clang++ -arch arm64 -isysroot "$sdk" -miphoneos-version-min=16.0 \
+              -std=c++20 -O2 -DUSE_SSE2NEON \
+              -I"$PWD/build-ios-runtime/_deps/sse2neon-src" -I"$PWD/aot-probe/generated" \
+              -I"$root/ps2xRuntime/include" -I"$root/ps2xIOP/include" \
+              -I"$root/ps2xRuntime/src/lib/Kernel" -I"$PWD/build-host-runtime/_deps/raylib-src/src" \
+              -c "$source" -o "aot-probe/objects/$count.o" 2>&1 | tee -a ios-report/aot-compile.log
+            xcrun lipo "aot-probe/objects/$count.o" -verify_arch arm64
+          done < <(find aot-probe/generated -name '*.cpp' -print0)
+          test "$count" -gt 0
+          xcrun libtool -static -o ios-report/libsynthetic_aot.a aot-probe/objects/*.o
+          xcrun nm ios-report/libsynthetic_aot.a | c++filt > ios-report/aot-symbols.txt
+          echo "Compiled $count generated C++ files for iPhone ARM64; not linked or executed yet." | tee ios-report/aot-result.txt
+          cp -R aot-probe/generated ios-report/aot-generated
       - name: Link and package native component probe IPA
         id: probe
         if: ${{ steps.iosruntime.outcome == 'success' }}
@@ -487,7 +549,7 @@ jobs:
               title.numberOfLines = 0;
               [stack addArrangedSubview:title];
               UILabel *sub = [[UILabel alloc] init];
-              sub.text = @"v0.7.1  •  GAME FILE / CPU PROBE";
+              sub.text = @"v0.8.0  •  GAME FILE / CPU PROBE";
               sub.textColor = UIColor.systemTealColor;
               sub.font = [UIFont monospacedSystemFontOfSize:13 weight:UIFontWeightSemibold];
               sub.numberOfLines = 0;
@@ -708,7 +770,7 @@ jobs:
           info = dict(CFBundleDevelopmentRegion='en', CFBundleDisplayName='F1-06 Probe',
               CFBundleExecutable='F106Probe', CFBundleIdentifier='com.f106ios.runtimeprobe',
               CFBundleInfoDictionaryVersion='6.0', CFBundleName='F106Probe', CFBundlePackageType='APPL',
-              CFBundleShortVersionString='0.7.1', CFBundleVersion='4', MinimumOSVersion='16.0',
+              CFBundleShortVersionString='0.8.0', CFBundleVersion='5', MinimumOSVersion='16.0',
               CFBundleSupportedPlatforms=['iPhoneOS'], LSRequiresIPhoneOS=True, UIDeviceFamily=[1,2],
               UIFileSharingEnabled=True, LSSupportsOpeningDocumentsInPlace=True,
               UILaunchScreen={}, UISupportedInterfaceOrientations=['UIInterfaceOrientationPortrait','UIInterfaceOrientationLandscapeLeft','UIInterfaceOrientationLandscapeRight'],
@@ -725,14 +787,14 @@ jobs:
           grep -F 'ps2x::audio::backendOrder' ios-report/probe-symbols.txt
           grep -F 'GSMem::WriteCT32' ios-report/probe-symbols.txt
           grep -F 'GSMem::ReadCT32' ios-report/probe-symbols.txt
-          (cd probe-build && zip -q -r ../F1-06-iOS-v0.7.1-Probe-unsigned.ipa Payload)
-          unzip -t F1-06-iOS-v0.7.1-Probe-unsigned.ipa
+          (cd probe-build && zip -q -r ../F1-06-iOS-v0.8.0-Probe-unsigned.ipa Payload)
+          unzip -t F1-06-iOS-v0.8.0-Probe-unsigned.ipa
       - name: Upload unsigned native probe IPA
         if: ${{ steps.probe.outcome == 'success' }}
         uses: actions/upload-artifact@v4
         with:
-          name: F1-06-iOS-v0.7.1-Probe-unsigned
-          path: F1-06-iOS-v0.7.1-Probe-unsigned.ipa
+          name: F1-06-iOS-v0.8.0-Probe-unsigned
+          path: F1-06-iOS-v0.8.0-Probe-unsigned.ipa
           if-no-files-found: error
       - name: Summarize component results
         if: always()
@@ -742,6 +804,7 @@ jobs:
           RUNTIME: ${{ steps.runtime.outcome }}
           IOS_RUNTIME: ${{ steps.iosruntime.outcome }}
           PROBE: ${{ steps.probe.outcome }}
+          AOT: ${{ steps.aot.outcome }}
         run: |
           mkdir -p ios-report
           {
@@ -750,13 +813,14 @@ jobs:
             echo "macOS ARM64 core runtime: $RUNTIME"
             echo "iPhone SDK runtime archive (compile only): $IOS_RUNTIME"
             echo "Unsigned component probe IPA: $PROBE"
-            echo "No game ELF, generated game code, full runtime link or gameplay tested."
+            echo "Synthetic ELF static recompilation / iOS object compilation: $AOT"
+            echo "No commercial game ELF, generated game code, full runtime link or gameplay tested."
           } | tee ios-report/result.txt | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Upload component reports
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: F1-06-iOS-v0.7.1-components
+          name: F1-06-iOS-v0.8.0-components
           path: ios-report/
           if-no-files-found: warn
       - name: Enforce component results
@@ -767,9 +831,11 @@ jobs:
           RUNTIME: ${{ steps.runtime.outcome }}
           IOS_RUNTIME: ${{ steps.iosruntime.outcome }}
           PROBE: ${{ steps.probe.outcome }}
+          AOT: ${{ steps.aot.outcome }}
         run: |
           test "$IOP" = success
           test "$RECOMP" = success
           test "$RUNTIME" = success || test "$RUNTIME" = skipped
           test "$IOS_RUNTIME" = success || { test "$RUNTIME" = skipped && test "$IOS_RUNTIME" = skipped; }
           test "$PROBE" = success || { test "$IOS_RUNTIME" = skipped && test "$PROBE" = skipped; }
+          test "$AOT" = success || { test "$IOS_RUNTIME" = skipped && test "$AOT" = skipped; }
