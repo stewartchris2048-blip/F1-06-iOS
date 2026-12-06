@@ -1,4 +1,4 @@
-name: F1-06-iOS v0.2.0 - Native components
+name: F1-06-iOS v0.2.1 - Native components
 on:
   workflow_dispatch:
     inputs:
@@ -72,7 +72,7 @@ jobs:
           cmake --build build-ios-iop --target ps2_iop --parallel 3 2>&1 | tee ios-report/iop-build.log
           test -s build-ios-iop/libps2_iop.a
           xcrun lipo -info build-ios-iop/libps2_iop.a | tee ios-report/iop-architecture.txt
-          xcrun lipo -verify_arch arm64 build-ios-iop/libps2_iop.a
+          xcrun lipo build-ios-iop/libps2_iop.a -verify_arch arm64
           xcrun otool -l build-ios-iop/libps2_iop.a > ios-report/iop-load-commands.txt
           grep -A4 LC_BUILD_VERSION ios-report/iop-load-commands.txt | head -n 20 || true
           cp build-ios-iop/libps2_iop.a ios-report/
@@ -121,7 +121,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: F1-06-iOS-v0.2.0-components
+          name: F1-06-iOS-v0.2.1-components
           path: ios-report/
           if-no-files-found: warn
       - name: Enforce component results
