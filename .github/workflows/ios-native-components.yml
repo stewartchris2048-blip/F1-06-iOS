@@ -1,4 +1,4 @@
-name: F1-06-iOS v0.8.0 - Synthetic static recompilation and ARM64 object test
+name: F1-06-iOS v0.9.0 - Execute synthetic AOT code on iPhone
 on:
   workflow_dispatch:
     inputs:
@@ -275,11 +275,43 @@ jobs:
           cp -R aot-probe/generated ios-report/aot-generated
       - name: Link and package native component probe IPA
         id: probe
-        if: ${{ steps.iosruntime.outcome == 'success' }}
+        if: ${{ steps.iosruntime.outcome == 'success' && steps.aot.outcome == 'success' }}
         continue-on-error: true
         run: |
           set -euo pipefail
           mkdir -p probe-build/Payload/F106Probe.app
+          # Verify the reviewed synthetic function before running it without a full runtime.
+          python3 - <<'PY'
+          import hashlib
+          from pathlib import Path
+          p=Path('aot-probe/generated/probe_return_42_0x100000.cpp')
+          digest=hashlib.sha256(p.read_bytes()).hexdigest()
+          assert digest == '593d6c2b2703e492db640295d20a6a295a47f4d934fb878c152daf0ccc3b7466', 'Generated probe changed; review its runtime dependencies before execution: '+digest
+          PY
+          cat > probe-build/aot-check.cpp <<'CPP'
+          #include <cstdint>
+          #include "ps2_runtime.h"
+          #include "ps2_recompiled_functions.h"
+          extern const uint32_t g_ps2RecompiledFunctionTableBase;
+          extern const uint32_t g_ps2RecompiledFunctionTableEnd;
+          extern const uint32_t g_ps2RecompiledFunctionTableSlotCount;
+          extern PS2Runtime::RecompiledFunction g_ps2RecompiledFunctionTable[];
+          extern "C" int RunSyntheticAot(uint32_t *value, uint32_t *returnedPC) {
+              constexpr uint32_t entry=0x00100000u, returnPC=0x00102000u;
+              if (!value || !returnedPC) return 0;
+              *value=0; *returnedPC=0;
+              if (g_ps2RecompiledFunctionTableBase!=entry || g_ps2RecompiledFunctionTableEnd!=entry+4 || g_ps2RecompiledFunctionTableSlotCount!=1) return -1;
+              auto fn=g_ps2RecompiledFunctionTable[0];
+              if (fn!=&probe_return_42_0x100000) return -2;
+              R5900Context ctx;
+              ctx.pc=entry;
+              ctx.r[31]=_mm_set_epi64x(0,returnPC);
+              // This exact generated function uses registers only; no memory or runtime calls.
+              fn(nullptr,&ctx,nullptr);
+              *value=getRegU32(&ctx,2); *returnedPC=ctx.pc;
+              return (*value==42 && *returnedPC==returnPC) ? 1 : 0;
+          }
+          CPP
           cat > probe-build/probe.mm <<'OBJC'
           #import <UIKit/UIKit.h>
           #import <Metal/Metal.h>
@@ -300,6 +332,7 @@ jobs:
           #include "emulator/core/iop_memory.h"
           #include "ps2_audio_sistema.h"
           #include <exception>
+          extern "C" int RunSyntheticAot(uint32_t *,uint32_t *);
           
           // Read only a bounded span; the disc itself is never copied or mapped into RAM.
           namespace Import {
@@ -428,6 +461,9 @@ jobs:
                   }
                   id<MTLDevice> gpu = MTLCreateSystemDefaultDevice();
                   [lines addObject:gpu ? [NSString stringWithFormat:@"PASS  Metal device: %@", gpu.name] : @"FAIL  Metal device unavailable"];
+                  uint32_t aotValue=0, aotPC=0;
+                  int aotStatus=RunSyntheticAot(&aotValue,&aotPC);
+                  [lines addObject:[NSString stringWithFormat:@"%@ AOT synthetic MIPS execution\nReturn value: %u (expected 42)\nReturn PC: 0x%08x (expected 0x00102000)\nStatus: %d",aotStatus==1?@"PASS":@"FAIL",aotValue,aotPC,aotStatus]];
                   [lines addObject:@"\nNot yet tested: game boot and complete PS2 graphics/audio integration."];
                   return [lines componentsJoinedByString:@"\n\n"];
               }
@@ -549,7 +585,7 @@ jobs:
               title.numberOfLines = 0;
               [stack addArrangedSubview:title];
               UILabel *sub = [[UILabel alloc] init];
-              sub.text = @"v0.8.0  •  GAME FILE / CPU PROBE";
+              sub.text = @"v0.9.0  •  AOT EXECUTION / GAME FILE PROBE";
               sub.textColor = UIColor.systemTealColor;
               sub.font = [UIFont monospacedSystemFontOfSize:13 weight:UIFontWeightSemibold];
               sub.numberOfLines = 0;
@@ -754,9 +790,14 @@ jobs:
             -std=c++20 -fobjc-arc -O2 -I"$root/ps2xIOP/include" -I"$root/ps2xIOP/src" \
             -DUSE_SSE2NEON -I"$PWD/build-ios-runtime/_deps/sse2neon-src" \
             -I"$root/ps2xRuntime/include" -c probe-build/probe.mm -o probe-build/probe.o
+          xcrun --sdk iphoneos clang++ -arch arm64 -isysroot "$sdk" -miphoneos-version-min=16.0 \
+            -std=c++20 -O2 -DUSE_SSE2NEON -I"$PWD/build-ios-runtime/_deps/sse2neon-src" \
+            -I"$PWD/aot-probe/generated" -I"$root/ps2xRuntime/include" -I"$root/ps2xIOP/include" \
+            -I"$root/ps2xRuntime/src/lib/Kernel" -I"$PWD/build-host-runtime/_deps/raylib-src/src" \
+            -c probe-build/aot-check.cpp -o probe-build/aot-check.o
           app=probe-build/Payload/F106Probe.app
           xcrun --sdk iphoneos clang++ -arch arm64 -isysroot "$sdk" -miphoneos-version-min=16.0 \
-            probe-build/probe.o build-ios-runtime/ps2xRuntime/libps2_runtime.a build-ios-iop/libps2_iop.a \
+            probe-build/probe.o probe-build/aot-check.o ios-report/libsynthetic_aot.a build-ios-runtime/ps2xRuntime/libps2_runtime.a build-ios-iop/libps2_iop.a \
             -framework UIKit -framework Foundation -framework Metal -framework MetalKit -framework CoreGraphics -framework AVFoundation -framework GameController -framework UniformTypeIdentifiers \
             -Wl,-map,ios-report/probe-link-map.txt -o "$app/F106Probe" 2>&1 | tee ios-report/probe-link.log
           python3 - <<'PY'
@@ -770,7 +811,7 @@ jobs:
           info = dict(CFBundleDevelopmentRegion='en', CFBundleDisplayName='F1-06 Probe',
               CFBundleExecutable='F106Probe', CFBundleIdentifier='com.f106ios.runtimeprobe',
               CFBundleInfoDictionaryVersion='6.0', CFBundleName='F106Probe', CFBundlePackageType='APPL',
-              CFBundleShortVersionString='0.8.0', CFBundleVersion='5', MinimumOSVersion='16.0',
+              CFBundleShortVersionString='0.9.0', CFBundleVersion='6', MinimumOSVersion='16.0',
               CFBundleSupportedPlatforms=['iPhoneOS'], LSRequiresIPhoneOS=True, UIDeviceFamily=[1,2],
               UIFileSharingEnabled=True, LSSupportsOpeningDocumentsInPlace=True,
               UILaunchScreen={}, UISupportedInterfaceOrientations=['UIInterfaceOrientationPortrait','UIInterfaceOrientationLandscapeLeft','UIInterfaceOrientationLandscapeRight'],
@@ -787,14 +828,16 @@ jobs:
           grep -F 'ps2x::audio::backendOrder' ios-report/probe-symbols.txt
           grep -F 'GSMem::WriteCT32' ios-report/probe-symbols.txt
           grep -F 'GSMem::ReadCT32' ios-report/probe-symbols.txt
-          (cd probe-build && zip -q -r ../F1-06-iOS-v0.8.0-Probe-unsigned.ipa Payload)
-          unzip -t F1-06-iOS-v0.8.0-Probe-unsigned.ipa
+          grep -F 'probe_return_42_0x100000' ios-report/probe-symbols.txt
+          grep -F 'RunSyntheticAot' ios-report/probe-symbols.txt
+          (cd probe-build && zip -q -r ../F1-06-iOS-v0.9.0-Probe-unsigned.ipa Payload)
+          unzip -t F1-06-iOS-v0.9.0-Probe-unsigned.ipa
       - name: Upload unsigned native probe IPA
         if: ${{ steps.probe.outcome == 'success' }}
         uses: actions/upload-artifact@v4
         with:
-          name: F1-06-iOS-v0.8.0-Probe-unsigned
-          path: F1-06-iOS-v0.8.0-Probe-unsigned.ipa
+          name: F1-06-iOS-v0.9.0-Probe-unsigned
+          path: F1-06-iOS-v0.9.0-Probe-unsigned.ipa
           if-no-files-found: error
       - name: Summarize component results
         if: always()
@@ -814,13 +857,14 @@ jobs:
             echo "iPhone SDK runtime archive (compile only): $IOS_RUNTIME"
             echo "Unsigned component probe IPA: $PROBE"
             echo "Synthetic ELF static recompilation / iOS object compilation: $AOT"
+            echo "Synthetic function linked into probe when IPA succeeds; on-device execution requires user test."
             echo "No commercial game ELF, generated game code, full runtime link or gameplay tested."
           } | tee ios-report/result.txt | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Upload component reports
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: F1-06-iOS-v0.8.0-components
+          name: F1-06-iOS-v0.9.0-components
           path: ios-report/
           if-no-files-found: warn
       - name: Enforce component results
