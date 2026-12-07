@@ -1,4 +1,4 @@
-name: F1-06-iOS v0.20.0 - EE custom syscall dispatch and guest kernel memory
+name: F1-06-iOS v0.21.0 - EE hardware register bus and timer bootstrap
 on:
   workflow_dispatch:
     inputs:
@@ -502,6 +502,148 @@ jobs:
           CPP
           ccache clang++ -std=c++20 -O2 -Wall -Wextra -Werror probe-build/boot-overrides-test.cpp -o probe-build/boot-overrides-test
           probe-build/boot-overrides-test | tee ios-report/boot-overrides-tests.txt
+          # Bounded startup hardware model; register semantics checked against the
+          # pinned runtime's ps2_memory.cpp. Not a full EE/IOP hardware backend.
+          cat > probe-build/boot-hw.h <<'CPP'
+          #pragma once
+          #include <array>
+          #include <cstdint>
+          #include <map>
+          struct BootHw {
+              enum class Result { Done, Unsupported, NeedsBackend };
+              struct Timer { uint32_t count=0,mode=0,compare=0,hold=0; uint64_t frac=0; };
+              std::array<Timer,4> timer{};
+              std::array<uint8_t,16384> scratch{};
+              uint32_t intStat=0,intMask=0,dmaStat=0,dmaMask=0;
+              std::map<uint32_t,uint32_t> dma;
+              uint64_t reads=0,writes=0;
+              static constexpr uint32_t bases[10]={0x10008000,0x10009000,0x1000a000,0x1000b000,0x1000b400,0x1000c000,0x1000c400,0x1000c800,0x1000d000,0x1000d400};
+              static bool decode(uint32_t a,unsigned &i,uint32_t &off) {
+                  for(i=0;i<4;++i) {
+                      off=a-(0x10000000u+i*0x800u);
+                      if(off==0||off==0x10||off==0x20||(i<2&&off==0x30))return true;
+                  }return false;
+              }
+              static bool scratchSpan(uint32_t a,unsigned n) {
+                  return a>=0x70000000u && uint64_t(a)-0x70000000u+n<=16384;
+              }
+              static bool dmaReg(uint32_t a,bool &chcr) {
+                  chcr=false;
+                  if(a>=0x1000e000u && a<=0x1000e060u && !(a&15u))return true;
+                  for(uint32_t b:bases) {
+                      uint32_t off=a-b;
+                      if(off==0||off==0x10||off==0x20||off==0x30||off==0x40||off==0x50||off==0x80) {
+                          chcr=off==0;return true;
+                      }
+                  }return false;
+              }
+              // Deterministic virtual EE cycles; not measured or cycle-accurate.
+              void tick(uint32_t cycles) {
+                  constexpr uint64_t hz[4]={147456000,9216000,576000,15734};
+                  for(unsigned i=0;i<4;++i) {
+                      auto &t=timer[i];
+                      if(!(t.mode&0x80))continue;
+                      uint64_t scaled=t.frac+uint64_t(cycles)*hz[t.mode&3];
+                      uint64_t ticks=scaled/294912000;t.frac=scaled%294912000;
+                      if(!ticks)continue;
+                      uint32_t old=t.count;
+                      uint32_t dist=(t.compare-old)&0xffffu;
+                      uint64_t match=dist?dist:65536u,overflow=65536u-old;
+                      bool hit=ticks>=match;
+                      bool wrap=ticks>=overflow && (!(t.mode&0x40)||overflow<=match);
+                      if((t.mode&0x40)&&hit) {
+                          uint64_t rest=ticks-match;
+                          t.count=t.compare?uint32_t(rest%t.compare):uint32_t(rest&65535);
+                      } else t.count=uint32_t((old+ticks)&65535);
+                      if(hit&&(t.mode&0x100)&&!(t.mode&0x400)) {t.mode|=0x400;intStat|=1u<<(9+i);}
+                      if(wrap&&(t.mode&0x200)&&!(t.mode&0x800)) {t.mode|=0x800;intStat|=1u<<(9+i);}
+                  }
+              }
+              bool irqPending()const{return (intStat&intMask)!=0||(dmaStat&dmaMask)!=0;}
+              Result access(uint32_t a,unsigned n,bool store,uint64_t &value) {
+                  if(n!=4||(a&3))return Result::Unsupported;
+                  unsigned i=0;uint32_t off=0;bool chcr=false;
+                  uint32_t v=uint32_t(value);
+                  if(decode(a,i,off)) {
+                      auto &t=timer[i];
+                      if(store) {
+                          if(off==0){t.count=v&65535;t.frac=0;}
+                          else if(off==0x10){
+                              // Gate/HBLANK edge behavior requires video timing.
+                              if(v&0x4)return Result::NeedsBackend;
+                              uint32_t old=t.mode;
+                              t.mode=(v&0x3ff)|((old&0xc00)&~v);
+                              if((old^t.mode)&0x83)t.frac=0;
+                          }else if(off==0x20)t.compare=v&65535;
+                          else t.hold=v&65535;
+                      }else value=off==0?t.count:off==0x10?t.mode:off==0x20?t.compare:t.hold;
+                  }else if(a==0x1000f000u) {
+                      if(store)intStat&=~(v&0x7fffu);else value=intStat;
+                  }else if(a==0x1000f010u) {
+                      if(store)intMask^=v&0x7fffu;else value=intMask;
+                  }else if(a==0x1000e010u) {
+                      if(store){dmaStat&=~(v&0x3ff);dmaMask^=(v>>16)&0x3ff;}
+                      else value=dmaStat|(dmaMask<<16)|((dmaStat&dmaMask)?0x80000000u:0);
+                  }else if(dmaReg(a,chcr)) {
+                      // Never report a transfer complete without doing the transfer.
+                      if(store && chcr && (v&0x100))return Result::NeedsBackend;
+                      if(store)dma[a]=v;else {auto it=dma.find(a);value=it==dma.end()?0:it->second;}
+                  }else return Result::Unsupported;
+                  if(store)++writes;else ++reads;
+                  return Result::Done;
+              }
+          };
+          CPP
+          cat > probe-build/boot-hw-test.cpp <<'CPP'
+          #include "boot-hw.h"
+          #include <cassert>
+          #include <cstdio>
+          int main(){
+              BootHw h;using R=BootHw::Result;
+              auto wr=[&](uint32_t a,uint64_t v){return h.access(a,4,true,v);};
+              auto rd=[&](uint32_t a){uint64_t v=0;assert(h.access(a,4,false,v)==R::Done);return v;};
+              assert(rd(0x10001810)==0);
+              assert(wr(0x10001820,3)==R::Done);
+              assert(wr(0x10001810,0x1c0)==R::Done);
+              h.tick(6);
+              assert(rd(0x10001800)==0);
+              assert(rd(0x10001810)==0x5c0);
+              assert(rd(0x1000f000)==(1u<<12));
+              assert(!h.irqPending());
+              assert(wr(0x1000f010,1u<<12)==R::Done);
+              assert(h.irqPending());
+              assert(wr(0x1000f000,1u<<12)==R::Done);
+              assert(!h.irqPending());
+              assert(wr(0x10001810,0x5c0)==R::Done);
+              assert(rd(0x10001810)==0x1c0);
+              assert(wr(0x10000000,65535)==R::Done);
+              assert(wr(0x10000010,0x280)==R::Done);
+              h.tick(2);
+              assert(rd(0x10000000)==0);
+              assert(rd(0x10000010)==0xa80);
+              assert(wr(0x10000810,0x82)==R::Done);
+              h.tick(511);
+              assert(rd(0x10000800)==0);
+              h.tick(1);
+              assert(rd(0x10000800)==1);
+              assert(wr(0x1000e010,1u<<18)==R::Done);
+              assert(rd(0x1000e010)==(1u<<18));
+              assert(wr(0x1000e010,1u<<18)==R::Done);
+              assert(rd(0x1000e010)==0);
+              assert(wr(0x1000a010,0x1000)==R::Done);
+              assert(rd(0x1000a010)==0x1000);
+              assert(wr(0x1000a000,0x100)==R::NeedsBackend);
+              assert(rd(0x1000a000)==0);
+              assert(wr(0x10001810,4)==R::NeedsBackend);
+              assert(wr(0x1000f240,1)==R::Unsupported);
+              assert(BootHw::scratchSpan(0x70003ff0,16));
+              assert(!BootHw::scratchSpan(0x70003ff1,16));
+              assert(!BootHw::scratchSpan(0x6fffffff,1));
+              std::puts("PASS startup hardware model assertions");
+          }
+          CPP
+          ccache clang++ -std=c++20 -O2 -Wall -Wextra -Werror probe-build/boot-hw-test.cpp -o probe-build/boot-hw-test
+          probe-build/boot-hw-test | tee ios-report/boot-hw-tests.txt
           # Verify the reviewed synthetic function before running it without a full runtime.
           python3 - <<'PY'
           import hashlib
@@ -596,6 +738,7 @@ jobs:
           #include <cstring>
           #include "boot-sync.h"
           #include "boot-overrides.h"
+          #include "boot-hw.h"
           #include "ps2x/iop/ps2_path.h"
           #include "emulator/core/iop_memory.h"
           #include "ps2_audio_sistema.h"
@@ -725,6 +868,8 @@ jobs:
                   bool threadReady=false,heapReady=false;
                   BootSync bootSync;
                   BootOverrides overrides;
+                  BootHw hardware;
+                  NSMutableString *hwTrace=[NSMutableString string];
                   if(!overrides.initialize(ee)) throw std::runtime_error("Guest kernel mirror initialization failed");
                   struct Invocation { Reg g[32]; uint32_t f[32],cp0[32],facc,fcr31,shift,returnPC,id,stackFloor; uint64_t hi[2],lo[2]; bool fpCondition; };
                   std::vector<Invocation> invocations;
@@ -749,7 +894,9 @@ jobs:
                       if((out&0x7f800000u)==0) out&=0x80000000u;
                       return true;
                   };
-                  for(unsigned step=0;step<1000000;++step) {
+                  for(unsigned step=0;step<4000000;++step) {
+                      if(step) hardware.tick(1);
+                      if(hardware.irqPending()) {reason=@"EE hardware IRQ pending: needs interrupt delivery backend";break;}
                       if(pc==0 && !invocations.empty() && !delay) {
                           Reg result=g[2];Invocation parent=invocations.back();invocations.pop_back();
                           std::copy_n(parent.g,32,g);std::copy_n(parent.f,32,f);std::copy_n(parent.cp0,32,cp0);
@@ -836,11 +983,14 @@ jobs:
                       else if(op==1 && rt==25) shiftBytes=((uint32_t(x)^w)&7)*2;
                       else if(op==0x1e || op==0x1f) {
                           uint32_t addr=BootOverrides::physical(uint32_t(x)+imm)&~15u;
-                          if(addr>ramSize-16) {reason=@"quadword outside EE RAM";break;}
+                          uint8_t *mem=nullptr;
+                          if(addr<=ramSize-16)mem=ee.data()+addr;
+                          else if(BootHw::scratchSpan(addr,16))mem=hardware.scratch.data()+(addr-0x70000000u);
+                          else {reason=[NSString stringWithFormat:@"quadword outside supported EE memory: 0x%08x",addr];break;}
                           if(op==0x1f) {
-                              for(unsigned i=0;i<8;++i) {ee[addr+i]=uint8_t(y>>(i*8));ee[addr+8+i]=uint8_t(g[rt].hi>>(i*8));}
+                              for(unsigned i=0;i<8;++i) {mem[i]=uint8_t(y>>(i*8));mem[8+i]=uint8_t(g[rt].hi>>(i*8));}
                           } else if(rt) {
-                              Reg v={};for(unsigned i=0;i<8;++i) {v.lo|=uint64_t(ee[addr+i])<<(i*8);v.hi|=uint64_t(ee[addr+8+i])<<(i*8);}g[rt]=v;
+                              Reg v={};for(unsigned i=0;i<8;++i) {v.lo|=uint64_t(mem[i])<<(i*8);v.hi|=uint64_t(mem[8+i])<<(i*8);}g[rt]=v;
                           }
                       }
                       else if(op==0) {
@@ -937,10 +1087,22 @@ jobs:
                       else if(op==0x20 || op==0x21 || op==0x23 || op==0x24 || op==0x25 || op==0x27 || op==0x28 || op==0x29 || op==0x2b || op==0x37 || op==0x3f || op==0x31 || op==0x39) {
                           uint32_t addr=BootOverrides::physical(uint32_t(x)+imm);
                           unsigned n=(op==0x20||op==0x24||op==0x28)?1:(op==0x21||op==0x25||op==0x29)?2:(op==0x37||op==0x3f)?8:4;
-                          if(addr>ramSize-n || (addr&(n-1))) {reason=@"memory outside aligned EE RAM";break;}
+                          if(addr&(n-1)) {reason=[NSString stringWithFormat:@"unaligned EE memory: 0x%08x width=%u",addr,n];break;}
                           bool store=op==0x28||op==0x29||op==0x2b||op==0x3f||op==0x39;
-                          if(store) {uint64_t value=op==0x39?f[rt]:y;for(unsigned i=0;i<n;++i) ee[addr+i]=uint8_t(value>>(8*i));}
-                          else {uint64_t v=0;for(unsigned i=0;i<n;++i)v|=uint64_t(ee[addr+i])<<(8*i);
+                          uint64_t v=store?(op==0x39?f[rt]:y):0;
+                          uint8_t *mem=nullptr;
+                          if(addr<=ramSize-n)mem=ee.data()+addr;
+                          else if(BootHw::scratchSpan(addr,n))mem=hardware.scratch.data()+(addr-0x70000000u);
+                          if(mem) {
+                              if(store)for(unsigned i=0;i<n;++i)mem[i]=uint8_t(v>>(8*i));
+                              else for(unsigned i=0;i<n;++i)v|=uint64_t(mem[i])<<(8*i);
+                          } else {
+                              auto result=hardware.access(addr,n,store,v);
+                              if(hardware.reads+hardware.writes<256 || result!=BootHw::Result::Done)
+                                  [hwTrace appendFormat:@"PC 0x%08x %@%u 0x%08x value=0x%016llx %@\n",pc,store?@"W":@"R",n*8,addr,(unsigned long long)v,result==BootHw::Result::Done?@"(model)":result==BootHw::Result::NeedsBackend?@"(needs backend)":@"(unsupported)"];
+                              if(result!=BootHw::Result::Done) {reason=[NSString stringWithFormat:@"EE %@ %@%u address=0x%08x",result==BootHw::Result::NeedsBackend?@"hardware backend required":@"unmapped hardware/memory",store?@"W":@"R",n*8,addr];break;}
+                          }
+                          if(!store) {
                               if(op==0x31) f[rt]=uint32_t(v);
                               else if(op==0x20) put(rt,uint64_t(int64_t(int8_t(v))));
                               else if(op==0x21) put(rt,uint64_t(int64_t(int16_t(v))));
@@ -960,7 +1122,11 @@ jobs:
                   startupResult=[startupResult stringByAppendingFormat:@"\nSemaphores: %zu / event flags: %zu",bootSync.sem.size(),bootSync.events.size()];
                   startupResult=[startupResult stringByAppendingFormat:@"\nCustom syscalls: %zu / guest handlers entered: %u / returned: %u / active: %zu",overrides.handlers.size(),callbacksStarted,callbacksReturned,invocations.size()];
                   for(const auto &kv:overrides.handlers) [kernelTrace appendFormat:@"Registered syscall 0x%08x -> 0x%08x\n",kv.first,kv.second];
+                  startupResult=[startupResult stringByAppendingFormat:@"\nHardware reads: %llu writes: %llu / INTC stat=0x%08x mask=0x%08x / DMAC stat=0x%08x mask=0x%08x",(unsigned long long)hardware.reads,(unsigned long long)hardware.writes,hardware.intStat,hardware.intMask,hardware.dmaStat,hardware.dmaMask];
+                  for(unsigned i=0;i<4;++i) [hwTrace appendFormat:@"Timer %u count=0x%04x mode=0x%03x compare=0x%04x\n",i,hardware.timer[i].count,hardware.timer[i].mode,hardware.timer[i].compare];
                   [trace appendString:kernelTrace];
+                  [trace appendString:@"Hardware trace (bounded):\n"];
+                  [trace appendString:hwTrace];
                   [trace appendString:@"Stop neighborhood (guest RAM, not a trace):\n"];
                   uint32_t stopPhys=BootOverrides::physical(pc);
                   if(stopPhys<=ramSize-4 && !(stopPhys&3)) {
@@ -986,7 +1152,7 @@ jobs:
                   return op==9 || (op>=10 && op<=15);
               };
               NSMutableString *details=[NSMutableString string];
-              NSMutableString *analysis=[NSMutableString stringWithFormat:@"F1-06 ELF analysis v0.20.0\nSHA-256: %@\nEntry: 0x%08x\n",sha,entry];
+              NSMutableString *analysis=[NSMutableString stringWithFormat:@"F1-06 ELF analysis v0.21.0\nSHA-256: %@\nEntry: 0x%08x\n",sha,entry];
               for(unsigned i=0;i<count;++i) {
                   size_t p=size_t(i)*phsize;
                   if(u32(ph,p)!=1 || !(u32(ph,p+24)&1)) continue;
@@ -1229,7 +1395,7 @@ jobs:
               title.numberOfLines = 0;
               [stack addArrangedSubview:title];
               UILabel *sub = [[UILabel alloc] init];
-              sub.text = @"v0.20.0  •  AOT / KERNEL DISPATCH";
+              sub.text = @"v0.21.0  •  AOT / HARDWARE BUS";
               sub.textColor = UIColor.systemTealColor;
               sub.font = [UIFont monospacedSystemFontOfSize:13 weight:UIFontWeightSemibold];
               sub.numberOfLines = 0;
@@ -1455,7 +1621,7 @@ jobs:
           info = dict(CFBundleDevelopmentRegion='en', CFBundleDisplayName='F1-06 Probe',
               CFBundleExecutable='F106Probe', CFBundleIdentifier='com.f106ios.runtimeprobe',
               CFBundleInfoDictionaryVersion='6.0', CFBundleName='F106Probe', CFBundlePackageType='APPL',
-              CFBundleShortVersionString='0.20.0', CFBundleVersion='17', MinimumOSVersion='16.0',
+              CFBundleShortVersionString='0.21.0', CFBundleVersion='18', MinimumOSVersion='16.0',
               CFBundleSupportedPlatforms=['iPhoneOS'], LSRequiresIPhoneOS=True, UIDeviceFamily=[1,2],
               UIFileSharingEnabled=True, LSSupportsOpeningDocumentsInPlace=True,
               UILaunchScreen={}, UISupportedInterfaceOrientations=['UIInterfaceOrientationPortrait','UIInterfaceOrientationLandscapeLeft','UIInterfaceOrientationLandscapeRight'],
@@ -1474,14 +1640,14 @@ jobs:
           grep -F 'GSMem::ReadCT32' ios-report/probe-symbols.txt
           grep -F 'probe_return_42_0x100000' ios-report/probe-symbols.txt
           grep -F 'RunSyntheticAot' ios-report/probe-symbols.txt
-          (cd probe-build && zip -q -r ../F1-06-iOS-v0.20.0-Probe-unsigned.ipa Payload)
-          unzip -t F1-06-iOS-v0.20.0-Probe-unsigned.ipa
+          (cd probe-build && zip -q -r ../F1-06-iOS-v0.21.0-Probe-unsigned.ipa Payload)
+          unzip -t F1-06-iOS-v0.21.0-Probe-unsigned.ipa
       - name: Upload unsigned native probe IPA
         if: ${{ steps.probe.outcome == 'success' }}
         uses: actions/upload-artifact@v4
         with:
-          name: F1-06-iOS-v0.20.0-Probe-unsigned
-          path: F1-06-iOS-v0.20.0-Probe-unsigned.ipa
+          name: F1-06-iOS-v0.21.0-Probe-unsigned
+          path: F1-06-iOS-v0.21.0-Probe-unsigned.ipa
           if-no-files-found: error
       - name: Summarize component results
         if: always()
@@ -1512,6 +1678,7 @@ jobs:
           {
             echo "Pinned upstream kernel and scheduler entry points (not linked to probe yet)"
             grep -nE 'void CreateSema|void WaitSema|void CreateEventFlag' "$root/src/lib/Kernel/Syscalls/Sync.cpp" || true
+            grep -nE 'PS2Memory::(advanceEeTimers|readIORegister|writeIORegister|processPendingTransfers)' "$root/src/lib/ps2_memory.cpp" || true
             grep -nE 'void SetupThread|void SetupHeap|setupCurrentThread|bindMainContextForSyscall|configureGuestHeap' "$root/src/lib/Kernel/Syscalls/System.cpp" || true
             grep -nE 'handleSyscall|initializeEeKernelState|eeScheduler|configureGuestHeap|loadELF|bool initialize' "$root/include/ps2_runtime.h" || true
             if test -f build-ios-runtime/ps2xRuntime/libps2_runtime.a; then
@@ -1528,7 +1695,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: F1-06-iOS-v0.20.0-components
+          name: F1-06-iOS-v0.21.0-components
           path: ios-report/
           if-no-files-found: warn
       - name: Enforce component results
