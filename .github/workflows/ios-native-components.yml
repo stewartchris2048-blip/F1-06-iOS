@@ -1,4 +1,4 @@
-name: F1-06-iOS v0.19.0 - EE synchronization and kernel regression tests
+name: F1-06-iOS v0.20.0 - EE custom syscall dispatch and guest kernel memory
 on:
   workflow_dispatch:
     inputs:
@@ -423,6 +423,85 @@ jobs:
           CPP
           ccache clang++ -std=c++20 -O2 -Wall -Wextra -Werror probe-build/boot-sync-test.cpp -o probe-build/boot-sync-test
           probe-build/boot-sync-test | tee ios-report/boot-sync-tests.txt
+          # Guest-only syscall table and callback address validation.
+          cat > probe-build/boot-overrides.h <<'CPP'
+          #pragma once
+          #include "boot-sync.h"
+          struct BootOverrides {
+              static constexpr uint32_t table=0x11f80, limit=0x80000;
+              static constexpr uint32_t stackLow=0x01f00000,stackHigh=0x01f80000,stackSize=0x4000;
+              static constexpr uint32_t maxDepth=8;
+              std::map<uint32_t,uint32_t> handlers;
+              static uint32_t physical(uint32_t a) {
+                  // EE cached/uncached direct RAM aliases; MMIO remains unmapped.
+                  if(a>=0x80000000u && a<0xc0000000u) return a&0x1fffffffu;
+                  if(a>=0x20000000u && a<0x22000000u) return a-0x20000000u;
+                  if(a>=0x30000000u && a<0x32000000u) return a-0x30000000u;
+                  return a;
+              }
+              static bool span(const std::vector<uint8_t>& ram,uint32_t a,uint32_t n) {
+                  return uint64_t(physical(a))+n<=ram.size();
+              }
+              static bool mirror(uint32_t id,uint32_t &a) {
+                  int64_t offset=int64_t(table)+int64_t(int32_t(id))*4;
+                  if(offset<0||offset+4>limit)return false;
+                  a=uint32_t(offset);return true;
+              }
+              bool initialize(std::vector<uint8_t>& ram) {
+                  if(ram.size()<limit)return false;
+                  BootSync::set(ram,0x2f0,0x8001);BootSync::set(ram,0x2f8,0x1f80);
+                  return true;
+              }
+              bool install(std::vector<uint8_t>& ram,uint32_t id,uint32_t address) {
+                  uint32_t a=0;
+                  if(!mirror(id,a)||!span(ram,a,4))return false;
+                  if(address && ((address&3)||!span(ram,address,4)||physical(address)==0))return false;
+                  if(address && !handlers.count(id) && handlers.size()>=512)return false;
+                  if(address)handlers[id]=address;else handlers.erase(id);
+                  BootSync::set(ram,a,address);return true;
+              }
+              uint32_t lookup(uint32_t id)const {
+                  auto it=handlers.find(id);return it==handlers.end()?0:it->second;
+              }
+              static uint32_t stackTop(uint32_t depth) {
+                  if(depth>=maxDepth)return 0;
+                  return stackHigh-depth*stackSize-16;
+              }
+          };
+          CPP
+          cat > probe-build/boot-overrides-test.cpp <<'CPP'
+          #include "boot-overrides.h"
+          #include <cassert>
+          #include <cstdio>
+          int main(){
+              BootOverrides k;std::vector<uint8_t> ram(32u*1024u*1024u);
+              assert(k.initialize(ram));
+              assert(BootSync::get(ram,0x2f0)==0x8001);
+              assert(BootSync::get(ram,0x2f8)==0x1f80);
+              assert(k.install(ram,0x83,0x109820));
+              assert(k.lookup(0x83)==0x109820);
+              assert(BootSync::get(ram,0x1218c)==0x109820);
+              assert(k.install(ram,uint32_t(-1),0x80109820));
+              assert(BootSync::get(ram,0x11f7c)==0x80109820);
+              assert(!k.install(ram,0x83,0x109821));
+              assert(!k.install(ram,0x83,0x10000000));
+              assert(!k.install(ram,0x7fffffff,0x109820));
+              assert(k.install(ram,0x83,0));
+              assert(k.lookup(0x83)==0&&BootSync::get(ram,0x1218c)==0);
+              assert(BootOverrides::physical(0xa0109820)==0x109820);
+              assert(BootOverrides::physical(0x80109820)==0x109820);
+              assert(BootOverrides::physical(0x20109820)==0x109820);
+              assert(BootOverrides::physical(0x30109820)==0x109820);
+              assert(!BootOverrides::span(ram,0x10000000,4));
+              assert(!BootOverrides::span(ram,0x81fffffe,4));
+              assert(BootOverrides::stackTop(0)-BootOverrides::stackTop(1)==0x4000);
+              assert(BootOverrides::stackTop(7)-0x4000>=BootOverrides::stackLow);
+              assert(BootOverrides::stackTop(8)==0);
+              std::puts("PASS guest kernel table and callback address tests: 22 assertions");
+          }
+          CPP
+          ccache clang++ -std=c++20 -O2 -Wall -Wextra -Werror probe-build/boot-overrides-test.cpp -o probe-build/boot-overrides-test
+          probe-build/boot-overrides-test | tee ios-report/boot-overrides-tests.txt
           # Verify the reviewed synthetic function before running it without a full runtime.
           python3 - <<'PY'
           import hashlib
@@ -516,6 +595,7 @@ jobs:
           #include <cmath>
           #include <cstring>
           #include "boot-sync.h"
+          #include "boot-overrides.h"
           #include "ps2x/iop/ps2_path.h"
           #include "emulator/core/iop_memory.h"
           #include "ps2_audio_sistema.h"
@@ -644,6 +724,11 @@ jobs:
                   uint32_t target=0, mainStack=0, stackSize=0, heapBase=0, heapLimit=0, kernelCalls=0;
                   bool threadReady=false,heapReady=false;
                   BootSync bootSync;
+                  BootOverrides overrides;
+                  if(!overrides.initialize(ee)) throw std::runtime_error("Guest kernel mirror initialization failed");
+                  struct Invocation { Reg g[32]; uint32_t f[32],cp0[32],facc,fcr31,shift,returnPC,id,stackFloor; uint64_t hi[2],lo[2]; bool fpCondition; };
+                  std::vector<Invocation> invocations;
+                  unsigned callbacksStarted=0,callbacksReturned=0;
                   NSMutableString *kernelTrace=[NSMutableString string];
                   NSMutableString *trace=[NSMutableString string];
                   NSString *reason=@"instruction budget";
@@ -665,8 +750,17 @@ jobs:
                       return true;
                   };
                   for(unsigned step=0;step<1000000;++step) {
-                      if(pc>ramSize-4 || (pc&3)) { reason=@"PC outside aligned EE RAM"; break; }
-                      uint32_t w=u32(ee,pc), op=w>>26,rs=(w>>21)&31,rt=(w>>16)&31,rd=(w>>11)&31,sa=(w>>6)&31,fn=w&63;
+                      if(pc==0 && !invocations.empty() && !delay) {
+                          Reg result=g[2];Invocation parent=invocations.back();invocations.pop_back();
+                          std::copy_n(parent.g,32,g);std::copy_n(parent.f,32,f);std::copy_n(parent.cp0,32,cp0);
+                          std::copy_n(parent.hi,2,hi);std::copy_n(parent.lo,2,lo);
+                          facc=parent.facc;fcr31=parent.fcr31;shiftBytes=parent.shift;fpCondition=parent.fpCondition;
+                          g[2]=result;pc=parent.returnPC;++callbacksReturned;
+                          if(callbacksReturned<=256) [kernelTrace appendFormat:@"Guest handler 0x%02x returned v0=0x%08x to 0x%08x\n",parent.id,uint32_t(result.lo),pc];
+                      }
+                      if(pc==0 || !BootOverrides::span(ee,pc,4) || (pc&3)) { reason=@"PC outside aligned EE RAM"; break; }
+                      if(!invocations.empty() && (uint32_t(g[29].lo)<invocations.back().stackFloor || uint32_t(g[29].lo)>invocations.back().stackFloor+BootOverrides::stackSize)) {reason=@"EE syscall callback stack outside reserved range";break;}
+                      uint32_t w=u32(ee,BootOverrides::physical(pc)), op=w>>26,rs=(w>>21)&31,rt=(w>>16)&31,rd=(w>>11)&31,sa=(w>>6)&31,fn=w&63;
                       stopWord=w;
                       recentPC[fetchCount%32]=pc; recentWord[fetchCount%32]=w; ++fetchCount;
                       if(step<96) [trace appendFormat:@"0x%08x: 0x%08x%@\n",pc,w,delay?@" [delay]":@""];
@@ -741,7 +835,7 @@ jobs:
                       else if(op==1 && rt==24) shiftBytes=(uint32_t(x)^w)&15;
                       else if(op==1 && rt==25) shiftBytes=((uint32_t(x)^w)&7)*2;
                       else if(op==0x1e || op==0x1f) {
-                          uint32_t addr=(uint32_t(x)+imm)&~15u;
+                          uint32_t addr=BootOverrides::physical(uint32_t(x)+imm)&~15u;
                           if(addr>ramSize-16) {reason=@"quadword outside EE RAM";break;}
                           if(op==0x1f) {
                               for(unsigned i=0;i<8;++i) {ee[addr+i]=uint8_t(y>>(i*8));ee[addr+8+i]=uint8_t(g[rt].hi>>(i*8));}
@@ -767,7 +861,28 @@ jobs:
                               // Bootstrap subset follows the pinned PS2Recomp System.cpp conventions.
                               // This is not a scheduler or a full kernel: reject every unimplemented call.
                               if(delay) {reason=@"EE syscall in delay slot requires runtime";ok=false;break;}
-                              if(id==0x3c && !threadReady && a1==0xffffffffu && a2>0 && a2<ramSize && a0<ramSize) {
+                              uint32_t handler=overrides.lookup(id);
+                              bool recursive=false;
+                              for(const auto &frame:invocations) if(frame.id==id)recursive=true;
+                              if(handler && !recursive) {
+                                  uint32_t top=BootOverrides::stackTop(uint32_t(invocations.size()));
+                                  if(!top||!heapReady||heapLimit>BootOverrides::stackLow||!BootOverrides::span(ee,handler,4)||(handler&3)) {
+                                      reason=@"EE syscall override requires valid reserved stack and guest handler";ok=false;break;
+                                  }
+                                  Invocation frame={};
+                                  std::copy_n(g,32,frame.g);std::copy_n(f,32,frame.f);std::copy_n(cp0,32,frame.cp0);
+                                  std::copy_n(hi,2,frame.hi);std::copy_n(lo,2,frame.lo);
+                                  frame.facc=facc;frame.fcr31=fcr31;frame.shift=shiftBytes;frame.fpCondition=fpCondition;
+                                  frame.returnPC=pc+4;frame.id=id;frame.stackFloor=top+16-BootOverrides::stackSize;
+                                  invocations.push_back(frame);
+                                  if(++callbacksStarted<=256) [kernelTrace appendFormat:@"PC 0x%08x syscall 0x%02x -> guest handler 0x%08x\n",pc,id,handler];
+                                  ++kernelCalls;++executed;put(29,sx(top));g[31]={0,0};pc=handler;continue;
+                              }
+                              if(id==0x74) {
+                                  if(!overrides.install(ee,a0,a1)) {reason=@"EE syscall SetSyscall rejected invalid guest handler or table index";ok=false;break;}
+                                  put(2,0);
+                                  if(kernelCalls<256) [kernelTrace appendFormat:@"SetSyscall index 0x%08x handler 0x%08x (guest table mirrored)\n",a0,a1];
+                              } else if(id==0x3c && !threadReady && a1==0xffffffffu && a2>0 && a2<ramSize && a0<ramSize) {
                                   mainStack=(ramSize-a2)&~15u; stackSize=a2;
                                   if(mainStack<0x01f00000u) {reason=@"EE syscall SetupThread stack outside supported range";ok=false;break;}
                                   if(a0) put(28,sx(a0));
@@ -785,7 +900,12 @@ jobs:
                                   put(2,0);
                               } else {
                                   int32_t result=0;
-                                  auto outcome=bootSync.call(ee,id,a0,a1,a2,uint32_t(g[7].lo),result);
+                                  // Synchronization ABI pointers use direct guest RAM aliases.
+                                  uint32_t p0=a0,p1=a1,p3=uint32_t(g[7].lo);
+                                  if(id==0x40||id==0x50)p0=BootOverrides::physical(p0);
+                                  if(id==0x47||id==uint32_t(-0x48)||id==0x59||id==uint32_t(-0x5a))p1=BootOverrides::physical(p1);
+                                  if(id==0x56||id==0x57||id==uint32_t(-0x58))p3=BootOverrides::physical(p3);
+                                  auto outcome=bootSync.call(ee,id,p0,p1,a2,p3,result);
                                   if(outcome==BootSync::Outcome::Done) put(2,sx(uint32_t(result)));
                                   else {
                                       reason=[NSString stringWithFormat:@"EE syscall v1=0x%08x a0=0x%08x a1=0x%08x (%@)",id,a0,a1,outcome==BootSync::Outcome::Blocked?@"blocked: needs real scheduler":@"unimplemented"];
@@ -815,7 +935,7 @@ jobs:
                       else if(op==14) put(rt,x^(w&65535));
                       else if(op==15) put(rt,sx((w&65535)<<16));
                       else if(op==0x20 || op==0x21 || op==0x23 || op==0x24 || op==0x25 || op==0x27 || op==0x28 || op==0x29 || op==0x2b || op==0x37 || op==0x3f || op==0x31 || op==0x39) {
-                          uint32_t addr=uint32_t(x)+imm;
+                          uint32_t addr=BootOverrides::physical(uint32_t(x)+imm);
                           unsigned n=(op==0x20||op==0x24||op==0x28)?1:(op==0x21||op==0x25||op==0x29)?2:(op==0x37||op==0x3f)?8:4;
                           if(addr>ramSize-n || (addr&(n-1))) {reason=@"memory outside aligned EE RAM";break;}
                           bool store=op==0x28||op==0x29||op==0x2b||op==0x3f||op==0x39;
@@ -838,7 +958,16 @@ jobs:
                   startupResult=[NSString stringWithFormat:@"%@ EE startup prefix (interpreted)\nRAM: 32 MiB / %u segments\nExecuted: %u\nStop PC: 0x%08x word=0x%08x\nStop reason: %@\nPending delay slot: %@\nHI/LO banks: %llu/%llu/%llu/%llu",prefixOK?@"PASS":@"FAIL",loaded,executed,pc,stopWord,reason,delay?@"YES":@"NO",(unsigned long long)hi[0],(unsigned long long)lo[0],(unsigned long long)hi[1],(unsigned long long)lo[1]];
                   startupResult=[startupResult stringByAppendingFormat:@"\nKernel bootstrap calls: %u\nThread: %@ stack=0x%08x size=0x%08x\nHeap: %@ 0x%08x..0x%08x",kernelCalls,threadReady?@"initialized (model)":@"pending",mainStack,stackSize,heapReady?@"initialized (model)":@"pending",heapBase,heapLimit];
                   startupResult=[startupResult stringByAppendingFormat:@"\nSemaphores: %zu / event flags: %zu",bootSync.sem.size(),bootSync.events.size()];
+                  startupResult=[startupResult stringByAppendingFormat:@"\nCustom syscalls: %zu / guest handlers entered: %u / returned: %u / active: %zu",overrides.handlers.size(),callbacksStarted,callbacksReturned,invocations.size()];
+                  for(const auto &kv:overrides.handlers) [kernelTrace appendFormat:@"Registered syscall 0x%08x -> 0x%08x\n",kv.first,kv.second];
                   [trace appendString:kernelTrace];
+                  [trace appendString:@"Stop neighborhood (guest RAM, not a trace):\n"];
+                  uint32_t stopPhys=BootOverrides::physical(pc);
+                  if(stopPhys<=ramSize-4 && !(stopPhys&3)) {
+                      uint32_t start=stopPhys>=32?stopPhys-32:0;
+                      for(uint32_t off=start;off<=ramSize-4 && uint64_t(off)<uint64_t(stopPhys)+64;off+=4)
+                          [trace appendFormat:@"0x%08x: 0x%08x%@\n",off,u32(ee,off),off==stopPhys?@" [stop]":@""];
+                  }
                   [trace appendString:@"Last fetched instructions:\n"];
                   for(uint32_t i=fetchCount>32?fetchCount-32:0;i<fetchCount;++i)
                       [trace appendFormat:@"0x%08x: 0x%08x\n",recentPC[i%32],recentWord[i%32]];
@@ -857,7 +986,7 @@ jobs:
                   return op==9 || (op>=10 && op<=15);
               };
               NSMutableString *details=[NSMutableString string];
-              NSMutableString *analysis=[NSMutableString stringWithFormat:@"F1-06 ELF analysis v0.19.0\nSHA-256: %@\nEntry: 0x%08x\n",sha,entry];
+              NSMutableString *analysis=[NSMutableString stringWithFormat:@"F1-06 ELF analysis v0.20.0\nSHA-256: %@\nEntry: 0x%08x\n",sha,entry];
               for(unsigned i=0;i<count;++i) {
                   size_t p=size_t(i)*phsize;
                   if(u32(ph,p)!=1 || !(u32(ph,p+24)&1)) continue;
@@ -1100,7 +1229,7 @@ jobs:
               title.numberOfLines = 0;
               [stack addArrangedSubview:title];
               UILabel *sub = [[UILabel alloc] init];
-              sub.text = @"v0.19.0  •  AOT / KERNEL SYNC";
+              sub.text = @"v0.20.0  •  AOT / KERNEL DISPATCH";
               sub.textColor = UIColor.systemTealColor;
               sub.font = [UIFont monospacedSystemFontOfSize:13 weight:UIFontWeightSemibold];
               sub.numberOfLines = 0;
@@ -1326,7 +1455,7 @@ jobs:
           info = dict(CFBundleDevelopmentRegion='en', CFBundleDisplayName='F1-06 Probe',
               CFBundleExecutable='F106Probe', CFBundleIdentifier='com.f106ios.runtimeprobe',
               CFBundleInfoDictionaryVersion='6.0', CFBundleName='F106Probe', CFBundlePackageType='APPL',
-              CFBundleShortVersionString='0.19.0', CFBundleVersion='16', MinimumOSVersion='16.0',
+              CFBundleShortVersionString='0.20.0', CFBundleVersion='17', MinimumOSVersion='16.0',
               CFBundleSupportedPlatforms=['iPhoneOS'], LSRequiresIPhoneOS=True, UIDeviceFamily=[1,2],
               UIFileSharingEnabled=True, LSSupportsOpeningDocumentsInPlace=True,
               UILaunchScreen={}, UISupportedInterfaceOrientations=['UIInterfaceOrientationPortrait','UIInterfaceOrientationLandscapeLeft','UIInterfaceOrientationLandscapeRight'],
@@ -1345,14 +1474,14 @@ jobs:
           grep -F 'GSMem::ReadCT32' ios-report/probe-symbols.txt
           grep -F 'probe_return_42_0x100000' ios-report/probe-symbols.txt
           grep -F 'RunSyntheticAot' ios-report/probe-symbols.txt
-          (cd probe-build && zip -q -r ../F1-06-iOS-v0.19.0-Probe-unsigned.ipa Payload)
-          unzip -t F1-06-iOS-v0.19.0-Probe-unsigned.ipa
+          (cd probe-build && zip -q -r ../F1-06-iOS-v0.20.0-Probe-unsigned.ipa Payload)
+          unzip -t F1-06-iOS-v0.20.0-Probe-unsigned.ipa
       - name: Upload unsigned native probe IPA
         if: ${{ steps.probe.outcome == 'success' }}
         uses: actions/upload-artifact@v4
         with:
-          name: F1-06-iOS-v0.19.0-Probe-unsigned
-          path: F1-06-iOS-v0.19.0-Probe-unsigned.ipa
+          name: F1-06-iOS-v0.20.0-Probe-unsigned
+          path: F1-06-iOS-v0.20.0-Probe-unsigned.ipa
           if-no-files-found: error
       - name: Summarize component results
         if: always()
@@ -1386,7 +1515,7 @@ jobs:
             grep -nE 'void SetupThread|void SetupHeap|setupCurrentThread|bindMainContextForSyscall|configureGuestHeap' "$root/src/lib/Kernel/Syscalls/System.cpp" || true
             grep -nE 'handleSyscall|initializeEeKernelState|eeScheduler|configureGuestHeap|loadELF|bool initialize' "$root/include/ps2_runtime.h" || true
             if test -f build-ios-runtime/ps2xRuntime/libps2_runtime.a; then
-              xcrun nm -C build-ios-runtime/ps2xRuntime/libps2_runtime.a | grep -E 'SetupThread|SetupHeap|CreateSema|PS2Runtime::handleSyscall|PS2Runtime::initializeEeKernelState' || true
+              xcrun nm -C build-ios-runtime/ps2xRuntime/libps2_runtime.a | grep -E 'SetupThread|SetupHeap|CreateSema|SetSyscall|PS2Runtime::handleSyscall|PS2Runtime::initializeEeKernelState|PS2Runtime::setEeSyscallOverride' || true
               xcrun nm -u build-ios-runtime/ps2xRuntime/libps2_runtime.a > ios-report/runtime-undefined-symbols.txt || true
             fi
           } > ios-report/kernel-integration.txt
@@ -1399,7 +1528,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: F1-06-iOS-v0.19.0-components
+          name: F1-06-iOS-v0.20.0-components
           path: ios-report/
           if-no-files-found: warn
       - name: Enforce component results
