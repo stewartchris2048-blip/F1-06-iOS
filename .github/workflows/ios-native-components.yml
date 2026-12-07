@@ -1,4 +1,4 @@
-name: F1-06-iOS v0.16.0 - EE shift state and extended boot probe
+name: F1-06-iOS v0.17.0 - EE floating point startup probe
 on:
   workflow_dispatch:
     inputs:
@@ -399,6 +399,7 @@ jobs:
           #include "runtime/gs/ps2_gs_memory.h"
           #include <vector>
           #include <cmath>
+          #include <cstring>
           #include "ps2x/iop/ps2_path.h"
           #include "emulator/core/iop_memory.h"
           #include "ps2_audio_sistema.h"
@@ -515,7 +516,9 @@ jobs:
                   }
                   struct Reg { uint64_t lo,hi; };
                   Reg g[32]={};
-                  uint32_t f[32]={};
+                  uint32_t f[32]={}, facc=0, fcr31=0, cp0[32]={};
+                  unsigned fpExecuted=0;
+                  bool fpCondition=false;
                   for(unsigned i=1;i<32;++i) g[i]={0x1122334455667788ull,0x8877665544332211ull};
                   for(unsigned i=0;i<32;++i) f[i]=0xffffffffu;
                   uint64_t hi[2]={1,1},lo[2]={1,1};
@@ -527,6 +530,21 @@ jobs:
                   NSString *reason=@"instruction budget";
                   auto sx=[](uint32_t v)->uint64_t { return uint64_t(int64_t(int32_t(v))); };
                   auto put=[&](unsigned r,uint64_t v){ if(r) g[r].lo=v; };
+                  // R5900 flushes denormals and treats exponent 255 as finite.
+                  // For now only execute normal finite operations with representable results;
+                  // stop explicitly for cases requiring exact EE rounding or saturation.
+                  auto fpRead=[](uint32_t v)->double {
+                      unsigned exp=(v>>23)&255;
+                      if(!exp) return (v>>31)?-0.0:0.0;
+                      double n=std::ldexp(double((v&0x7fffff)|0x800000),int(exp)-150);
+                      return (v>>31)?-n:n;
+                  };
+                  auto fpWrite=[](double v,uint32_t &out)->bool {
+                      if(!std::isfinite(v)||std::fabs(v)>double(3.4028234663852886e38)) return false;
+                      float z=float(v); std::memcpy(&out,&z,4);
+                      if((out&0x7f800000u)==0) out&=0x80000000u;
+                      return true;
+                  };
                   for(unsigned step=0;step<1000000;++step) {
                       if(pc>ramSize-4 || (pc&3)) { reason=@"PC outside aligned EE RAM"; break; }
                       uint32_t w=u32(ee,pc), op=w>>26,rs=(w>>21)&31,rt=(w>>16)&31,rd=(w>>11)&31,sa=(w>>6)&31,fn=w&63;
@@ -543,6 +561,9 @@ jobs:
                           branch=true; likely=op>=20;
                           switch(op&15) { case 4:taken=g[rs].lo==g[rt].lo;break;case 5:taken=g[rs].lo!=g[rt].lo;break;case 6:taken=int64_t(g[rs].lo)<=0;break;case 7:taken=int64_t(g[rs].lo)>0;break; }
                       }
+                      if(op==0x11 && rs==8 && rt<=3) {
+                          branch=true; taken=fpCondition==bool(rt&1); likely=(rt&2)!=0;
+                      }
                       if(branch) {
                           if(delay) {reason=@"branch in delay slot";break;}
                           if(link) put(op==0?rd:31,sx(pc+8));
@@ -556,6 +577,48 @@ jobs:
                           unsigned bank=op==0x1c?1:0;if(fn==0x11) hi[bank]=x;else lo[bank]=x;
                       } else if(op==0x11 && rs==4 && (w&0x7ffu)==0) f[rd]=uint32_t(y);
                       else if(op==0x11 && rs==0 && (w&0x7ffu)==0) put(rt,sx(f[rd]));
+                      else if(op==0x11 && rs==2 && (w&0x7ffu)==0 && (rd==0||rd==31)) {
+                          put(rt,sx(rd==0?0x2e30u:fcr31)); ++fpExecuted;
+                      } else if(op==0x11 && rs==6 && (w&0x7ffu)==0 && rd==31) {
+                          fcr31=uint32_t(y); fpCondition=(fcr31&0x00800000u)!=0; ++fpExecuted;
+                      } else if(op==0x11 && rs==16) {
+                          double a=fpRead(f[rd]),b=fpRead(f[rt]),acc=fpRead(facc),v=0;
+                          uint32_t *out=&f[sa]; bool numeric=true;
+                          switch(fn) {
+                          case 0: v=a+b;break;
+                          case 1: v=a-b;break;
+                          case 2: v=a*b;break;
+                          case 3: if(b==0) ok=false;else v=a/b;break;
+                          case 4: if(b<0) ok=false;else v=std::sqrt(b);break;
+                          case 5: *out=f[rd]&0x7fffffffu;numeric=false;break;
+                          case 6: *out=f[rd];numeric=false;break;
+                          case 7: *out=f[rd]^0x80000000u;numeric=false;break;
+                          case 0x18:v=a+b;out=&facc;break;
+                          case 0x19:v=a-b;out=&facc;break;
+                          case 0x1a:v=a*b;out=&facc;break;
+                          case 0x1c:v=acc+a*b;break;
+                          case 0x1d:v=acc-a*b;break;
+                          case 0x1e:v=acc+a*b;out=&facc;break;
+                          case 0x1f:v=acc-a*b;out=&facc;break;
+                          case 0x28:v=std::max(a,b);break;
+                          case 0x29:v=std::min(a,b);break;
+                          case 0x30:fpCondition=false;numeric=false;break;
+                          case 0x32:fpCondition=a==b;numeric=false;break;
+                          case 0x34:fpCondition=a<b;numeric=false;break;
+                          case 0x36:fpCondition=a<=b;numeric=false;break;
+                          default:ok=false;break;
+                          }
+                          if(ok && numeric) ok=fpWrite(v,*out);
+                          if(ok) {++fpExecuted;fcr31=(fcr31&~0x00800000u)|(fpCondition?0x00800000u:0);}
+                          else {reason=@"FPU operation needs exact EE semantics";break;}
+                      } else if(op==0x11 && rs==20 && fn==0x20) {
+                          if(!fpWrite(double(int32_t(f[rd])),f[sa])) {reason=@"FPU conversion unsupported";break;} ++fpExecuted;
+                      } else if(op==0x10 && (rs==0||rs==4) && (w&0x7ffu)==0 && (rd==9||rd==12||rd==13||rd==14)) {
+                          // Count is a diagnostic instruction count; control writes are shadowed only.
+                          if(rs==0) put(rt,sx(rd==9?executed:cp0[rd]));
+                          else if(rd==12||rd==13) {reason=@"COP0 control write requires kernel integration";break;}
+                          else cp0[rd]=uint32_t(y);
+                      }
                       else if(op==1 && rt==24) shiftBytes=(uint32_t(x)^w)&15;
                       else if(op==1 && rt==25) shiftBytes=((uint32_t(x)^w)&7)*2;
                       else if(op==0x1e || op==0x1f) {
@@ -624,7 +687,8 @@ jobs:
                   [trace appendString:@"Last fetched instructions:\n"];
                   for(uint32_t i=fetchCount>32?fetchCount-32:0;i<fetchCount;++i)
                       [trace appendFormat:@"0x%08x: 0x%08x\n",recentPC[i%32],recentWord[i%32]];
-                  [trace appendFormat:@"Shift state: %u\n",shiftBytes];
+                  [trace appendFormat:@"Shift state: %u\nFPU operations: %u\nACC: 0x%08x FCR31: 0x%08x\n",shiftBytes,fpExecuted,facc,fcr31];
+                  for(unsigned i=0;i<32;++i) [trace appendFormat:@"FPR %u: %08x\n",i,f[i]];
                   for(unsigned i=0;i<32;++i)
                       [trace appendFormat:@"GPR %u: %016llx:%016llx\n",i,(unsigned long long)g[i].hi,(unsigned long long)g[i].lo];
                   // Trace is written only to the report, not the diagnostic label.
@@ -638,7 +702,7 @@ jobs:
                   return op==9 || (op>=10 && op<=15);
               };
               NSMutableString *details=[NSMutableString string];
-              NSMutableString *analysis=[NSMutableString stringWithFormat:@"F1-06 ELF analysis v0.16.0\nSHA-256: %@\nEntry: 0x%08x\n",sha,entry];
+              NSMutableString *analysis=[NSMutableString stringWithFormat:@"F1-06 ELF analysis v0.17.0\nSHA-256: %@\nEntry: 0x%08x\n",sha,entry];
               for(unsigned i=0;i<count;++i) {
                   size_t p=size_t(i)*phsize;
                   if(u32(ph,p)!=1 || !(u32(ph,p+24)&1)) continue;
@@ -646,7 +710,7 @@ jobs:
                   [analysis appendFormat:@"Executable segment VA=0x%08x offset=%u bytes=%u\n",va,pos,fs];
                   if(uint64_t(entry)>=va && uint64_t(entry)-va<fs && ((entry-va)&3)==0) {
                       uint64_t delta=uint64_t(entry)-va;
-                      size_t n=size_t(std::min<uint64_t>(256,(uint64_t(fs)-delta)&~uint64_t(3)));
+                      size_t n=size_t(std::min<uint64_t>(512,(uint64_t(fs)-delta)&~uint64_t(3)));
                       Bytes head=r.read(e.off+pos+delta,n);
                       [details appendString:@"Entry point classification (not a control-flow trace):\n"];
                       for(size_t k=0;k<n;k+=4) {
@@ -881,7 +945,7 @@ jobs:
               title.numberOfLines = 0;
               [stack addArrangedSubview:title];
               UILabel *sub = [[UILabel alloc] init];
-              sub.text = @"v0.16.0  •  AOT / BOOT PROBE";
+              sub.text = @"v0.17.0  •  AOT / FPU STARTUP";
               sub.textColor = UIColor.systemTealColor;
               sub.font = [UIFont monospacedSystemFontOfSize:13 weight:UIFontWeightSemibold];
               sub.numberOfLines = 0;
@@ -1107,7 +1171,7 @@ jobs:
           info = dict(CFBundleDevelopmentRegion='en', CFBundleDisplayName='F1-06 Probe',
               CFBundleExecutable='F106Probe', CFBundleIdentifier='com.f106ios.runtimeprobe',
               CFBundleInfoDictionaryVersion='6.0', CFBundleName='F106Probe', CFBundlePackageType='APPL',
-              CFBundleShortVersionString='0.16.0', CFBundleVersion='13', MinimumOSVersion='16.0',
+              CFBundleShortVersionString='0.17.0', CFBundleVersion='14', MinimumOSVersion='16.0',
               CFBundleSupportedPlatforms=['iPhoneOS'], LSRequiresIPhoneOS=True, UIDeviceFamily=[1,2],
               UIFileSharingEnabled=True, LSSupportsOpeningDocumentsInPlace=True,
               UILaunchScreen={}, UISupportedInterfaceOrientations=['UIInterfaceOrientationPortrait','UIInterfaceOrientationLandscapeLeft','UIInterfaceOrientationLandscapeRight'],
@@ -1126,14 +1190,14 @@ jobs:
           grep -F 'GSMem::ReadCT32' ios-report/probe-symbols.txt
           grep -F 'probe_return_42_0x100000' ios-report/probe-symbols.txt
           grep -F 'RunSyntheticAot' ios-report/probe-symbols.txt
-          (cd probe-build && zip -q -r ../F1-06-iOS-v0.16.0-Probe-unsigned.ipa Payload)
-          unzip -t F1-06-iOS-v0.16.0-Probe-unsigned.ipa
+          (cd probe-build && zip -q -r ../F1-06-iOS-v0.17.0-Probe-unsigned.ipa Payload)
+          unzip -t F1-06-iOS-v0.17.0-Probe-unsigned.ipa
       - name: Upload unsigned native probe IPA
         if: ${{ steps.probe.outcome == 'success' }}
         uses: actions/upload-artifact@v4
         with:
-          name: F1-06-iOS-v0.16.0-Probe-unsigned
-          path: F1-06-iOS-v0.16.0-Probe-unsigned.ipa
+          name: F1-06-iOS-v0.17.0-Probe-unsigned
+          path: F1-06-iOS-v0.17.0-Probe-unsigned.ipa
           if-no-files-found: error
       - name: Summarize component results
         if: always()
@@ -1165,7 +1229,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: F1-06-iOS-v0.16.0-components
+          name: F1-06-iOS-v0.17.0-components
           path: ios-report/
           if-no-files-found: warn
       - name: Enforce component results
