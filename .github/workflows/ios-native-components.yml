@@ -1,4 +1,4 @@
-name: F1-06-iOS v0.18.0 - EE kernel bootstrap and runtime integration audit
+name: F1-06-iOS v0.19.0 - EE synchronization and kernel regression tests
 on:
   workflow_dispatch:
     inputs:
@@ -288,7 +288,7 @@ jobs:
           while IFS= read -r -d '' source; do
             count=$((count+1))
             echo "Compiling generated source: $source"
-            xcrun --sdk iphoneos clang++ -arch arm64 -isysroot "$sdk" -miphoneos-version-min=16.0 \
+            ccache "$(xcrun --sdk iphoneos --find clang++)" -arch arm64 -isysroot "$sdk" -miphoneos-version-min=16.0 \
               -std=c++20 -O2 -DUSE_SSE2NEON \
               -I"$PWD/build-ios-runtime/_deps/sse2neon-src" -I"$PWD/aot-probe/generated" \
               -I"$root/ps2xRuntime/include" -I"$root/ps2xIOP/include" \
@@ -308,6 +308,121 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p probe-build/Payload/F106Probe.app
+          # Standalone, reusable startup synchronization backend. ABI and return codes
+          # checked against pinned PS2Recomp Sync.cpp, State.h and EeScheduler.cpp.
+          cat > probe-build/boot-sync.h <<'CPP'
+          #pragma once
+          #include <cstdint>
+          #include <vector>
+          #include <map>
+          struct BootSync {
+              enum class Outcome { Unhandled, Done, Blocked };
+              struct Sema { int32_t count,max,initial; uint32_t attr,option; };
+              struct Event { uint32_t attr,option,initial,bits; };
+              std::map<uint32_t,Sema> sem;
+              std::map<uint32_t,Event> events;
+              uint32_t nextSema=1,nextEvent=1;
+              static bool range(const std::vector<uint8_t>& ram,uint32_t a,uint32_t n) {
+                  return a!=0 && !(a&3) && uint64_t(a)+n<=ram.size();
+              }
+              static uint32_t get(const std::vector<uint8_t>& ram,uint32_t a) {
+                  uint32_t v=0;for(unsigned i=0;i<4;++i) v|=uint32_t(ram[a+i])<<(8*i);return v;
+              }
+              static void set(std::vector<uint8_t>& ram,uint32_t a,uint32_t v) {
+                  for(unsigned i=0;i<4;++i) ram[a+i]=uint8_t(v>>(8*i));
+              }
+              Outcome call(std::vector<uint8_t>& ram,uint32_t id,uint32_t a,uint32_t b,uint32_t c,uint32_t d,int32_t &ret) {
+                  auto done=[&](int32_t value){ret=value;return Outcome::Done;};
+                  if(id==0x40) {
+                      if(!range(ram,a,24)) return done(-1);
+                      int32_t max=int32_t(get(ram,a+4)),init=int32_t(get(ram,a+8));
+                      if(max<=0||init<0||init>max||sem.size()>=256||nextSema>0x7fffffff) return done(-1);
+                      uint32_t n=nextSema++;
+                      sem.emplace(n,Sema{init,max,init,get(ram,a+16),get(ram,a+20)});
+                      return done(int32_t(n));
+                  }
+                  if(id==0x41||id==uint32_t(-0x49)||id==0x42||id==uint32_t(-0x43)||id==0x44||id==0x45||id==uint32_t(-0x46)||id==0x47||id==uint32_t(-0x48)) {
+                      auto it=sem.find(a);
+                      if(it==sem.end()) return done(-408);
+                      auto &v=it->second;
+                      if(id==0x41||id==uint32_t(-0x49)) {sem.erase(it);return done(int32_t(a));}
+                      if(id==0x42||id==uint32_t(-0x43)) {if(v.count==v.max)return done(-420);++v.count;return done(int32_t(a));}
+                      if(id==0x44||id==0x45||id==uint32_t(-0x46)) {
+                          if(v.count==0) return id==0x44?Outcome::Blocked:done(-419);
+                          --v.count;return done(int32_t(a));
+                      }
+                      if(!range(ram,b,24))return done(-1);
+                      set(ram,b,uint32_t(v.count));set(ram,b+4,uint32_t(v.max));set(ram,b+8,uint32_t(v.initial));
+                      set(ram,b+12,0);set(ram,b+16,v.attr);set(ram,b+20,v.option);return done(0);
+                  }
+                  if(id==0x50) {
+                      if(!range(ram,a,12)||events.size()>=256||nextEvent>0x7fffffff)return done(-1);
+                      uint32_t n=nextEvent++,bits=get(ram,a+8);
+                      events.emplace(n,Event{get(ram,a),get(ram,a+4),bits,bits});return done(int32_t(n));
+                  }
+                  if(id==0x51||id==0x52||id==uint32_t(-0x53)||id==0x54||id==uint32_t(-0x55)||id==0x56||id==0x57||id==uint32_t(-0x58)||id==0x59||id==uint32_t(-0x5a)) {
+                      bool waiting=id==0x56||id==0x57||id==uint32_t(-0x58);
+                      if(waiting && (c&~0x31u))return done(-405);
+                      if(waiting && !b)return done(-423);
+                      auto it=events.find(a);if(it==events.end())return done(-409);
+                      auto &v=it->second;
+                      if(id==0x51){events.erase(it);return done(0);}
+                      if(id==0x52||id==uint32_t(-0x53)){v.bits|=b;return done(0);}
+                      if(id==0x54||id==uint32_t(-0x55)){v.bits&=b;return done(0);}
+                      if(waiting){
+                          if(d&&!range(ram,d,4))return done(-1);
+                          bool match=(c&1)?(v.bits&b)!=0:(v.bits&b)==b;
+                          if(!match)return id==0x56?Outcome::Blocked:done(-421);
+                          if(d)set(ram,d,v.bits);
+                          if(c&0x20)v.bits=0;else if(c&0x10)v.bits&=~b;
+                          return done(0);
+                      }
+                      if(!range(ram,b,28))return done(-1);
+                      set(ram,b,v.attr);set(ram,b+4,v.option);set(ram,b+8,v.initial);set(ram,b+12,v.bits);
+                      set(ram,b+16,0);set(ram,b+20,0);set(ram,b+24,0);return done(0);
+                  }
+                  return Outcome::Unhandled;
+              }
+          };
+          CPP
+          cat > probe-build/boot-sync-test.cpp <<'CPP'
+          #include "boot-sync.h"
+          #include <cassert>
+          #include <cstdio>
+          int main(){
+              BootSync k;std::vector<uint8_t> ram(1024,0);
+              using O=BootSync::Outcome;
+              int32_t ret=0;
+              auto call=[&](uint32_t id,uint32_t a,uint32_t b=0,uint32_t c=0,uint32_t d=0){return k.call(ram,id,a,b,c,d,ret);};
+              BootSync::set(ram,20,2);BootSync::set(ram,24,1);BootSync::set(ram,32,7);
+              assert(call(0x40,16)==O::Done&&ret==1);
+              assert(call(0x44,1)==O::Done&&ret==1);
+              assert(call(0x44,1)==O::Blocked);
+              assert(call(0x45,1)==O::Done&&ret==-419);
+              assert(call(0x42,1)==O::Done&&ret==1);
+              assert(call(0x42,1)==O::Done&&ret==1);
+              assert(call(0x42,1)==O::Done&&ret==-420);
+              assert(call(0x47,1,64)==O::Done&&ret==0&&BootSync::get(ram,64)==2&&BootSync::get(ram,80)==7);
+              assert(call(0x41,1)==O::Done&&ret==1);
+              assert(call(0x45,1)==O::Done&&ret==-408);
+              assert(call(0x40,1016)==O::Done&&ret==-1);
+              assert(call(0x40,17)==O::Done&&ret==-1);
+              BootSync::set(ram,136,3);
+              assert(call(0x50,128)==O::Done&&ret==1);
+              assert(call(0x57,1,1,0x10,192)==O::Done&&ret==0&&BootSync::get(ram,192)==3);
+              assert(call(0x56,1,1,0,192)==O::Blocked);
+              assert(call(0x57,1,1,0,192)==O::Done&&ret==-421);
+              assert(call(0x52,1,4)==O::Done&&ret==0);
+              assert(call(0x57,1,5,0x21,192)==O::Done&&ret==0&&BootSync::get(ram,192)==6);
+              assert(call(0x59,1,224)==O::Done&&ret==0&&BootSync::get(ram,236)==0);
+              assert(call(0x51,1)==O::Done&&ret==0);
+              assert(call(0x56,1,1,0,192)==O::Done&&ret==-409);
+              assert(call(0x76,0)==O::Unhandled);
+              std::puts("PASS startup synchronization: 22 assertions");
+          }
+          CPP
+          ccache clang++ -std=c++20 -O2 -Wall -Wextra -Werror probe-build/boot-sync-test.cpp -o probe-build/boot-sync-test
+          probe-build/boot-sync-test | tee ios-report/boot-sync-tests.txt
           # Verify the reviewed synthetic function before running it without a full runtime.
           python3 - <<'PY'
           import hashlib
@@ -400,6 +515,7 @@ jobs:
           #include <vector>
           #include <cmath>
           #include <cstring>
+          #include "boot-sync.h"
           #include "ps2x/iop/ps2_path.h"
           #include "emulator/core/iop_memory.h"
           #include "ps2_audio_sistema.h"
@@ -527,6 +643,7 @@ jobs:
                   bool delay=false, prefixOK=false;
                   uint32_t target=0, mainStack=0, stackSize=0, heapBase=0, heapLimit=0, kernelCalls=0;
                   bool threadReady=false,heapReady=false;
+                  BootSync bootSync;
                   NSMutableString *kernelTrace=[NSMutableString string];
                   NSMutableString *trace=[NSMutableString string];
                   NSString *reason=@"instruction budget";
@@ -662,12 +779,21 @@ jobs:
                                   if(heapBase>=heapLimit || heapLimit>mainStack) {reason=@"EE syscall SetupHeap invalid bounds";ok=false;break;}
                                   put(2,sx(heapBase));heapReady=true;
                               } else if(id==0x3e && heapReady) put(2,sx(heapLimit));
-                              else if(id==0x3f) {reason=@"EE syscall 0x3f requires runtime verification";ok=false;break;}
-                              else {
-                                  reason=[NSString stringWithFormat:@"EE syscall v1=0x%08x a0=0x%08x a1=0x%08x",id,a0,a1];ok=false;break;
+                              else if(id==0x7f) put(2,sx(ramSize));
+                              else if((id==0x64||id==uint32_t(-0x68)) && a0<=3) {
+                                  // Single-threaded coherent RAM probe has no separate data cache.
+                                  put(2,0);
+                              } else {
+                                  int32_t result=0;
+                                  auto outcome=bootSync.call(ee,id,a0,a1,a2,uint32_t(g[7].lo),result);
+                                  if(outcome==BootSync::Outcome::Done) put(2,sx(uint32_t(result)));
+                                  else {
+                                      reason=[NSString stringWithFormat:@"EE syscall v1=0x%08x a0=0x%08x a1=0x%08x (%@)",id,a0,a1,outcome==BootSync::Outcome::Blocked?@"blocked: needs real scheduler":@"unimplemented"];
+                                      ok=false;break;
+                                  }
                               }
                               ++kernelCalls;
-                              [kernelTrace appendFormat:@"PC 0x%08x syscall 0x%02x -> v0=0x%08x (bootstrap model)\n",pc,id,uint32_t(g[2].lo)];
+                              if(kernelCalls<=256) [kernelTrace appendFormat:@"PC 0x%08x syscall 0x%02x -> v0=0x%08x (bootstrap model)\n",pc,id,uint32_t(g[2].lo)];
                               break;
                           }
                           case 0x10:put(rd,hi[0]);break;case 0x12:put(rd,lo[0]);break;
@@ -711,6 +837,7 @@ jobs:
                   }
                   startupResult=[NSString stringWithFormat:@"%@ EE startup prefix (interpreted)\nRAM: 32 MiB / %u segments\nExecuted: %u\nStop PC: 0x%08x word=0x%08x\nStop reason: %@\nPending delay slot: %@\nHI/LO banks: %llu/%llu/%llu/%llu",prefixOK?@"PASS":@"FAIL",loaded,executed,pc,stopWord,reason,delay?@"YES":@"NO",(unsigned long long)hi[0],(unsigned long long)lo[0],(unsigned long long)hi[1],(unsigned long long)lo[1]];
                   startupResult=[startupResult stringByAppendingFormat:@"\nKernel bootstrap calls: %u\nThread: %@ stack=0x%08x size=0x%08x\nHeap: %@ 0x%08x..0x%08x",kernelCalls,threadReady?@"initialized (model)":@"pending",mainStack,stackSize,heapReady?@"initialized (model)":@"pending",heapBase,heapLimit];
+                  startupResult=[startupResult stringByAppendingFormat:@"\nSemaphores: %zu / event flags: %zu",bootSync.sem.size(),bootSync.events.size()];
                   [trace appendString:kernelTrace];
                   [trace appendString:@"Last fetched instructions:\n"];
                   for(uint32_t i=fetchCount>32?fetchCount-32:0;i<fetchCount;++i)
@@ -730,7 +857,7 @@ jobs:
                   return op==9 || (op>=10 && op<=15);
               };
               NSMutableString *details=[NSMutableString string];
-              NSMutableString *analysis=[NSMutableString stringWithFormat:@"F1-06 ELF analysis v0.18.0\nSHA-256: %@\nEntry: 0x%08x\n",sha,entry];
+              NSMutableString *analysis=[NSMutableString stringWithFormat:@"F1-06 ELF analysis v0.19.0\nSHA-256: %@\nEntry: 0x%08x\n",sha,entry];
               for(unsigned i=0;i<count;++i) {
                   size_t p=size_t(i)*phsize;
                   if(u32(ph,p)!=1 || !(u32(ph,p+24)&1)) continue;
@@ -973,7 +1100,7 @@ jobs:
               title.numberOfLines = 0;
               [stack addArrangedSubview:title];
               UILabel *sub = [[UILabel alloc] init];
-              sub.text = @"v0.18.0  •  AOT / KERNEL BOOTSTRAP";
+              sub.text = @"v0.19.0  •  AOT / KERNEL SYNC";
               sub.textColor = UIColor.systemTealColor;
               sub.font = [UIFont monospacedSystemFontOfSize:13 weight:UIFontWeightSemibold];
               sub.numberOfLines = 0;
@@ -1174,11 +1301,11 @@ jobs:
           OBJC
           sdk=$(xcrun --sdk iphoneos --show-sdk-path)
           root="$PWD/third_party/PS2Recomp"
-          xcrun --sdk iphoneos clang++ -arch arm64 -isysroot "$sdk" -miphoneos-version-min=16.0 \
+          ccache "$(xcrun --sdk iphoneos --find clang++)" -arch arm64 -isysroot "$sdk" -miphoneos-version-min=16.0 \
             -std=c++20 -fobjc-arc -O2 -I"$root/ps2xIOP/include" -I"$root/ps2xIOP/src" \
             -DUSE_SSE2NEON -I"$PWD/build-ios-runtime/_deps/sse2neon-src" \
             -I"$root/ps2xRuntime/include" -c probe-build/probe.mm -o probe-build/probe.o
-          xcrun --sdk iphoneos clang++ -arch arm64 -isysroot "$sdk" -miphoneos-version-min=16.0 \
+          ccache "$(xcrun --sdk iphoneos --find clang++)" -arch arm64 -isysroot "$sdk" -miphoneos-version-min=16.0 \
             -std=c++20 -O2 -DUSE_SSE2NEON -I"$PWD/build-ios-runtime/_deps/sse2neon-src" \
             -I"$PWD/aot-probe/generated" -I"$root/ps2xRuntime/include" -I"$root/ps2xIOP/include" \
             -I"$root/ps2xRuntime/src/lib/Kernel" -I"$PWD/build-host-runtime/_deps/raylib-src/src" \
@@ -1199,7 +1326,7 @@ jobs:
           info = dict(CFBundleDevelopmentRegion='en', CFBundleDisplayName='F1-06 Probe',
               CFBundleExecutable='F106Probe', CFBundleIdentifier='com.f106ios.runtimeprobe',
               CFBundleInfoDictionaryVersion='6.0', CFBundleName='F106Probe', CFBundlePackageType='APPL',
-              CFBundleShortVersionString='0.18.0', CFBundleVersion='15', MinimumOSVersion='16.0',
+              CFBundleShortVersionString='0.19.0', CFBundleVersion='16', MinimumOSVersion='16.0',
               CFBundleSupportedPlatforms=['iPhoneOS'], LSRequiresIPhoneOS=True, UIDeviceFamily=[1,2],
               UIFileSharingEnabled=True, LSSupportsOpeningDocumentsInPlace=True,
               UILaunchScreen={}, UISupportedInterfaceOrientations=['UIInterfaceOrientationPortrait','UIInterfaceOrientationLandscapeLeft','UIInterfaceOrientationLandscapeRight'],
@@ -1218,14 +1345,14 @@ jobs:
           grep -F 'GSMem::ReadCT32' ios-report/probe-symbols.txt
           grep -F 'probe_return_42_0x100000' ios-report/probe-symbols.txt
           grep -F 'RunSyntheticAot' ios-report/probe-symbols.txt
-          (cd probe-build && zip -q -r ../F1-06-iOS-v0.18.0-Probe-unsigned.ipa Payload)
-          unzip -t F1-06-iOS-v0.18.0-Probe-unsigned.ipa
+          (cd probe-build && zip -q -r ../F1-06-iOS-v0.19.0-Probe-unsigned.ipa Payload)
+          unzip -t F1-06-iOS-v0.19.0-Probe-unsigned.ipa
       - name: Upload unsigned native probe IPA
         if: ${{ steps.probe.outcome == 'success' }}
         uses: actions/upload-artifact@v4
         with:
-          name: F1-06-iOS-v0.18.0-Probe-unsigned
-          path: F1-06-iOS-v0.18.0-Probe-unsigned.ipa
+          name: F1-06-iOS-v0.19.0-Probe-unsigned
+          path: F1-06-iOS-v0.19.0-Probe-unsigned.ipa
           if-no-files-found: error
       - name: Summarize component results
         if: always()
@@ -1255,10 +1382,12 @@ jobs:
           root=third_party/PS2Recomp/ps2xRuntime
           {
             echo "Pinned upstream kernel and scheduler entry points (not linked to probe yet)"
+            grep -nE 'void CreateSema|void WaitSema|void CreateEventFlag' "$root/src/lib/Kernel/Syscalls/Sync.cpp" || true
             grep -nE 'void SetupThread|void SetupHeap|setupCurrentThread|bindMainContextForSyscall|configureGuestHeap' "$root/src/lib/Kernel/Syscalls/System.cpp" || true
             grep -nE 'handleSyscall|initializeEeKernelState|eeScheduler|configureGuestHeap|loadELF|bool initialize' "$root/include/ps2_runtime.h" || true
             if test -f build-ios-runtime/ps2xRuntime/libps2_runtime.a; then
-              xcrun nm -C build-ios-runtime/ps2xRuntime/libps2_runtime.a | grep -E 'SetupThread|SetupHeap|PS2Runtime::handleSyscall|PS2Runtime::initializeEeKernelState' || true
+              xcrun nm -C build-ios-runtime/ps2xRuntime/libps2_runtime.a | grep -E 'SetupThread|SetupHeap|CreateSema|PS2Runtime::handleSyscall|PS2Runtime::initializeEeKernelState' || true
+              xcrun nm -u build-ios-runtime/ps2xRuntime/libps2_runtime.a > ios-report/runtime-undefined-symbols.txt || true
             fi
           } > ios-report/kernel-integration.txt
       - name: Compiler cache statistics
@@ -1270,7 +1399,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: F1-06-iOS-v0.18.0-components
+          name: F1-06-iOS-v0.19.0-components
           path: ios-report/
           if-no-files-found: warn
       - name: Enforce component results
