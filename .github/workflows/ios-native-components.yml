@@ -1,4 +1,4 @@
-name: F1-06-iOS v0.17.0 - EE floating point startup probe
+name: F1-06-iOS v0.18.0 - EE kernel bootstrap and runtime integration audit
 on:
   workflow_dispatch:
     inputs:
@@ -525,7 +525,9 @@ jobs:
                   uint32_t pc=entry,executed=0,stopWord=0,shiftBytes=0;
                   uint32_t recentPC[32]={},recentWord[32]={},fetchCount=0;
                   bool delay=false, prefixOK=false;
-                  uint32_t target=0;
+                  uint32_t target=0, mainStack=0, stackSize=0, heapBase=0, heapLimit=0, kernelCalls=0;
+                  bool threadReady=false,heapReady=false;
+                  NSMutableString *kernelTrace=[NSMutableString string];
                   NSMutableString *trace=[NSMutableString string];
                   NSString *reason=@"instruction budget";
                   auto sx=[](uint32_t v)->uint64_t { return uint64_t(int64_t(int32_t(v))); };
@@ -643,7 +645,31 @@ jobs:
                           case 0x0f:break; // SYNC: this isolated RAM model is single threaded.
                           case 0x28:put(rd,shiftBytes);break;
                           case 0x29:shiftBytes=uint32_t(x);break;
-                          case 0x0c:reason=[NSString stringWithFormat:@"EE syscall v1=0x%08x a0=0x%08x a1=0x%08x",uint32_t(g[3].lo),uint32_t(g[4].lo),uint32_t(g[5].lo)];ok=false;break;
+                          case 0x0c: {
+                              uint32_t id=uint32_t(g[3].lo),a0=uint32_t(g[4].lo),a1=uint32_t(g[5].lo),a2=uint32_t(g[6].lo);
+                              // Bootstrap subset follows the pinned PS2Recomp System.cpp conventions.
+                              // This is not a scheduler or a full kernel: reject every unimplemented call.
+                              if(delay) {reason=@"EE syscall in delay slot requires runtime";ok=false;break;}
+                              if(id==0x3c && !threadReady && a1==0xffffffffu && a2>0 && a2<ramSize && a0<ramSize) {
+                                  mainStack=(ramSize-a2)&~15u; stackSize=a2;
+                                  if(mainStack<0x01f00000u) {reason=@"EE syscall SetupThread stack outside supported range";ok=false;break;}
+                                  if(a0) put(28,sx(a0));
+                                  put(2,sx(mainStack));threadReady=true;
+                              } else if(id==0x3d && threadReady && !heapReady && a0<0x01f00000u) {
+                                  heapBase=(a0+15u)&~15u;
+                                  heapLimit=0x01f00000u;
+                                  if(a1 && a1!=0xffffffffu) heapLimit=uint32_t(std::min<uint64_t>(uint64_t(heapBase)+a1,heapLimit));
+                                  if(heapBase>=heapLimit || heapLimit>mainStack) {reason=@"EE syscall SetupHeap invalid bounds";ok=false;break;}
+                                  put(2,sx(heapBase));heapReady=true;
+                              } else if(id==0x3e && heapReady) put(2,sx(heapLimit));
+                              else if(id==0x3f) {reason=@"EE syscall 0x3f requires runtime verification";ok=false;break;}
+                              else {
+                                  reason=[NSString stringWithFormat:@"EE syscall v1=0x%08x a0=0x%08x a1=0x%08x",id,a0,a1];ok=false;break;
+                              }
+                              ++kernelCalls;
+                              [kernelTrace appendFormat:@"PC 0x%08x syscall 0x%02x -> v0=0x%08x (bootstrap model)\n",pc,id,uint32_t(g[2].lo)];
+                              break;
+                          }
                           case 0x10:put(rd,hi[0]);break;case 0x12:put(rd,lo[0]);break;
                           case 0x21:put(rd,sx(uint32_t(x)+uint32_t(y)));break;
                           case 0x23:put(rd,sx(uint32_t(x)-uint32_t(y)));break;
@@ -684,6 +710,8 @@ jobs:
                       if(delay) {pc=target;delay=false;} else pc+=4;
                   }
                   startupResult=[NSString stringWithFormat:@"%@ EE startup prefix (interpreted)\nRAM: 32 MiB / %u segments\nExecuted: %u\nStop PC: 0x%08x word=0x%08x\nStop reason: %@\nPending delay slot: %@\nHI/LO banks: %llu/%llu/%llu/%llu",prefixOK?@"PASS":@"FAIL",loaded,executed,pc,stopWord,reason,delay?@"YES":@"NO",(unsigned long long)hi[0],(unsigned long long)lo[0],(unsigned long long)hi[1],(unsigned long long)lo[1]];
+                  startupResult=[startupResult stringByAppendingFormat:@"\nKernel bootstrap calls: %u\nThread: %@ stack=0x%08x size=0x%08x\nHeap: %@ 0x%08x..0x%08x",kernelCalls,threadReady?@"initialized (model)":@"pending",mainStack,stackSize,heapReady?@"initialized (model)":@"pending",heapBase,heapLimit];
+                  [trace appendString:kernelTrace];
                   [trace appendString:@"Last fetched instructions:\n"];
                   for(uint32_t i=fetchCount>32?fetchCount-32:0;i<fetchCount;++i)
                       [trace appendFormat:@"0x%08x: 0x%08x\n",recentPC[i%32],recentWord[i%32]];
@@ -702,7 +730,7 @@ jobs:
                   return op==9 || (op>=10 && op<=15);
               };
               NSMutableString *details=[NSMutableString string];
-              NSMutableString *analysis=[NSMutableString stringWithFormat:@"F1-06 ELF analysis v0.17.0\nSHA-256: %@\nEntry: 0x%08x\n",sha,entry];
+              NSMutableString *analysis=[NSMutableString stringWithFormat:@"F1-06 ELF analysis v0.18.0\nSHA-256: %@\nEntry: 0x%08x\n",sha,entry];
               for(unsigned i=0;i<count;++i) {
                   size_t p=size_t(i)*phsize;
                   if(u32(ph,p)!=1 || !(u32(ph,p+24)&1)) continue;
@@ -945,7 +973,7 @@ jobs:
               title.numberOfLines = 0;
               [stack addArrangedSubview:title];
               UILabel *sub = [[UILabel alloc] init];
-              sub.text = @"v0.17.0  •  AOT / FPU STARTUP";
+              sub.text = @"v0.18.0  •  AOT / KERNEL BOOTSTRAP";
               sub.textColor = UIColor.systemTealColor;
               sub.font = [UIFont monospacedSystemFontOfSize:13 weight:UIFontWeightSemibold];
               sub.numberOfLines = 0;
@@ -1171,7 +1199,7 @@ jobs:
           info = dict(CFBundleDevelopmentRegion='en', CFBundleDisplayName='F1-06 Probe',
               CFBundleExecutable='F106Probe', CFBundleIdentifier='com.f106ios.runtimeprobe',
               CFBundleInfoDictionaryVersion='6.0', CFBundleName='F106Probe', CFBundlePackageType='APPL',
-              CFBundleShortVersionString='0.17.0', CFBundleVersion='14', MinimumOSVersion='16.0',
+              CFBundleShortVersionString='0.18.0', CFBundleVersion='15', MinimumOSVersion='16.0',
               CFBundleSupportedPlatforms=['iPhoneOS'], LSRequiresIPhoneOS=True, UIDeviceFamily=[1,2],
               UIFileSharingEnabled=True, LSSupportsOpeningDocumentsInPlace=True,
               UILaunchScreen={}, UISupportedInterfaceOrientations=['UIInterfaceOrientationPortrait','UIInterfaceOrientationLandscapeLeft','UIInterfaceOrientationLandscapeRight'],
@@ -1190,14 +1218,14 @@ jobs:
           grep -F 'GSMem::ReadCT32' ios-report/probe-symbols.txt
           grep -F 'probe_return_42_0x100000' ios-report/probe-symbols.txt
           grep -F 'RunSyntheticAot' ios-report/probe-symbols.txt
-          (cd probe-build && zip -q -r ../F1-06-iOS-v0.17.0-Probe-unsigned.ipa Payload)
-          unzip -t F1-06-iOS-v0.17.0-Probe-unsigned.ipa
+          (cd probe-build && zip -q -r ../F1-06-iOS-v0.18.0-Probe-unsigned.ipa Payload)
+          unzip -t F1-06-iOS-v0.18.0-Probe-unsigned.ipa
       - name: Upload unsigned native probe IPA
         if: ${{ steps.probe.outcome == 'success' }}
         uses: actions/upload-artifact@v4
         with:
-          name: F1-06-iOS-v0.17.0-Probe-unsigned
-          path: F1-06-iOS-v0.17.0-Probe-unsigned.ipa
+          name: F1-06-iOS-v0.18.0-Probe-unsigned
+          path: F1-06-iOS-v0.18.0-Probe-unsigned.ipa
           if-no-files-found: error
       - name: Summarize component results
         if: always()
@@ -1220,6 +1248,19 @@ jobs:
             echo "Synthetic function linked into probe when IPA succeeds; on-device execution requires user test."
             echo "No commercial game ELF, generated game code, full runtime link or gameplay tested."
           } | tee ios-report/result.txt | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Audit existing runtime kernel integration surface
+        if: always()
+        run: |
+          mkdir -p ios-report
+          root=third_party/PS2Recomp/ps2xRuntime
+          {
+            echo "Pinned upstream kernel and scheduler entry points (not linked to probe yet)"
+            grep -nE 'void SetupThread|void SetupHeap|setupCurrentThread|bindMainContextForSyscall|configureGuestHeap' "$root/src/lib/Kernel/Syscalls/System.cpp" || true
+            grep -nE 'handleSyscall|initializeEeKernelState|eeScheduler|configureGuestHeap|loadELF|bool initialize' "$root/include/ps2_runtime.h" || true
+            if test -f build-ios-runtime/ps2xRuntime/libps2_runtime.a; then
+              xcrun nm -C build-ios-runtime/ps2xRuntime/libps2_runtime.a | grep -E 'SetupThread|SetupHeap|PS2Runtime::handleSyscall|PS2Runtime::initializeEeKernelState' || true
+            fi
+          } > ios-report/kernel-integration.txt
       - name: Compiler cache statistics
         if: always()
         run: |
@@ -1229,7 +1270,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: F1-06-iOS-v0.17.0-components
+          name: F1-06-iOS-v0.18.0-components
           path: ios-report/
           if-no-files-found: warn
       - name: Enforce component results
