@@ -1,4 +1,4 @@
-name: F1-06-iOS v0.21.0 - EE hardware register bus and timer bootstrap
+name: F1-06-iOS v0.22.0 - EE packed arithmetic and unaligned memory
 on:
   workflow_dispatch:
     inputs:
@@ -644,6 +644,147 @@ jobs:
           CPP
           ccache clang++ -std=c++20 -O2 -Wall -Wextra -Werror probe-build/boot-hw-test.cpp -o probe-build/boot-hw-test
           probe-build/boot-hw-test | tee ios-report/boot-hw-tests.txt
+          # Portable packed integer backend: lane numbering is little endian.
+          cat > probe-build/boot-mmi.h <<'CPP'
+          #pragma once
+          #include <cstdint>
+          #include <algorithm>
+          struct BootVec { uint64_t lo=0,hi=0; };
+          struct BootMmi {
+              static uint64_t mask(unsigned bits){return (uint64_t(1)<<bits)-1;}
+              static uint64_t lane(BootVec a,unsigned bits,unsigned i){
+                  unsigned p=i*bits;return ((p<64?a.lo:a.hi)>>(p&63))&mask(bits);
+              }
+              static void set(BootVec &a,unsigned bits,unsigned i,uint64_t v){
+                  unsigned p=i*bits,sh=p&63;auto &h=p<64?a.lo:a.hi;
+                  h=(h&~(mask(bits)<<sh))|((v&mask(bits))<<sh);
+              }
+              static int64_t sign(uint64_t v,unsigned bits){
+                  return (v&(uint64_t(1)<<(bits-1)))?int64_t(v)-int64_t(uint64_t(1)<<bits):int64_t(v);
+              }
+              static bool execute(unsigned fn,unsigned sa,BootVec a,BootVec b,BootVec &out){
+                  out={};
+                  if(fn==9&&sa==14){out={b.lo,a.lo};return true;}
+                  if(fn==0x29&&sa==14){out={a.hi,b.hi};return true;}
+                  if(fn==0x29&&sa==27){
+                      constexpr uint64_t repeat=0x0001000100010001ull;
+                      out={(b.lo&65535)*repeat,(b.hi&65535)*repeat};return true;
+                  }
+                  if((fn==9||fn==0x29)&&(sa==18||sa==19)){
+                      if(fn==9)out=sa==18?BootVec{a.lo&b.lo,a.hi&b.hi}:BootVec{a.lo^b.lo,a.hi^b.hi};
+                      else out=sa==18?BootVec{a.lo|b.lo,a.hi|b.hi}:BootVec{~(a.lo|b.lo),~(a.hi|b.hi)};
+                      return true;
+                  }
+                  if(fn==0x34||fn==0x36||fn==0x37||fn==0x3c||fn==0x3e||fn==0x3f){
+                      unsigned bits=fn<0x3c?16:32,sh=sa&(bits-1);
+                      for(unsigned i=0;i<128/bits;++i){
+                          uint64_t y=lane(b,bits,i),v=0;
+                          if(fn==0x34||fn==0x3c)v=y<<sh;
+                          else if(fn==0x36||fn==0x3e)v=y>>sh;
+                          else v=uint64_t(sign(y,bits)>>sh);
+                          set(out,bits,i,v);
+                      }return true;
+                  }
+                  if(fn!=8&&fn!=0x28)return false;
+                  bool group1=fn==0x28;
+                  unsigned low=sa&3,bits=(sa&12)==0?32:(sa&12)==4?16:8;
+                  if(sa==0x12||sa==0x16||sa==0x1a){
+                      unsigned half=64/bits,start=group1?half:0;
+                      for(unsigned i=0;i<half;++i){
+                          set(out,bits,2*i,lane(b,bits,start+i));
+                          set(out,bits,2*i+1,lane(a,bits,start+i));
+                      }return true;
+                  }
+                  if(!group1&&(sa==0x13||sa==0x17||sa==0x1b)){
+                      unsigned half=64/bits;
+                      for(unsigned i=0;i<half;++i){
+                          set(out,bits,i,lane(b,bits,2*i));
+                          set(out,bits,i+half,lane(a,bits,2*i));
+                      }return true;
+                  }
+                  if(sa>=0x10){
+                      if(sa!=0x10&&sa!=0x11&&sa!=0x14&&sa!=0x15&&sa!=0x18&&sa!=0x19)return false;
+                      for(unsigned i=0;i<128/bits;++i){
+                          uint64_t x=lane(a,bits,i),y=lane(b,bits,i);
+                          int64_t v=0;
+                          if(group1){
+                              v=low?int64_t(x)-int64_t(y):int64_t(x)+int64_t(y);
+                              v=std::clamp<int64_t>(v,0,int64_t(mask(bits)));
+                          }else{
+                              int64_t X=sign(x,bits),Y=sign(y,bits),bound=int64_t(1)<<(bits-1);
+                              v=std::clamp<int64_t>(low?X-Y:X+Y,-bound,bound-1);
+                          }
+                          set(out,bits,i,uint64_t(v));
+                      }return true;
+                  }
+                  if(sa>10 || (!group1&&sa==0x0b) || (group1&&(sa==0||sa==8||sa==9)))return false;
+                  for(unsigned i=0;i<128/bits;++i){
+                      uint64_t x=lane(a,bits,i),y=lane(b,bits,i),v=0;
+                      int64_t X=sign(x,bits),Y=sign(y,bits);
+                      if(!group1){
+                          if(low==0)v=x+y;
+                          else if(low==1)v=x-y;
+                          else if(low==2)v=X>Y?mask(bits):0;
+                          else v=uint64_t(std::max(X,Y));
+                      }else{
+                          if(sa==4)v=i<4?x-y:x+y;
+                          else if(low==1){
+                              int64_t bound=(int64_t(1)<<(bits-1))-1;
+                              v=uint64_t(std::min(bound,Y<0?-Y:Y));
+                          }else if(low==2)v=x==y?mask(bits):0;
+                          else if(low==3)v=uint64_t(std::min(X,Y));
+                          else return false;
+                      }
+                      set(out,bits,i,v);
+                  }return true;
+              }
+              // LWL/LWR/LDL/LDR and corresponding stores merge bytes of an
+              // aligned word with the target register; no unaligned host access.
+              static uint64_t merge(uint8_t *mem,unsigned width,unsigned k,bool left,bool store,uint64_t reg){
+                  unsigned start=left?0:k,end=left?k+1:width;
+                  for(unsigned m=start;m<end;++m){
+                      unsigned i=left?width-1-k+m:m-k;
+                      unsigned shift=8*i;
+                      if(store)mem[m]=uint8_t(reg>>shift);
+                      else reg=(reg&~(uint64_t(255)<<shift))|(uint64_t(mem[m])<<shift);
+                  }return reg;
+              }
+          };
+          CPP
+          cat > probe-build/boot-mmi-test.cpp <<'CPP'
+          #include "boot-mmi.h"
+          #include <cassert>
+          #include <cstdio>
+          int main(){
+              BootVec a{0x1122334455667788ull,0x99aabbccddeeff00ull},b{0x0123456789abcdefull,0xfedcba9876543210ull},v{};
+              assert(BootMmi::execute(0x29,27,a,b,v)&&v.lo==0xcdefcdefcdefcdefull&&v.hi==0x3210321032103210ull);
+              assert(BootMmi::execute(9,14,a,b,v)&&v.lo==b.lo&&v.hi==a.lo);
+              assert(BootMmi::execute(0x29,14,a,b,v)&&v.lo==a.hi&&v.hi==b.hi);
+              assert(BootMmi::execute(0x29,18,a,b,v)&&v.lo==(a.lo|b.lo)&&v.hi==(a.hi|b.hi));
+              assert(BootMmi::execute(9,19,a,b,v)&&v.lo==(a.lo^b.lo));
+              assert(BootMmi::execute(8,8,{~0ull,~0ull},{0x0101010101010101ull,0x0101010101010101ull},v)&&v.lo==0&&v.hi==0);
+              assert(BootMmi::execute(8,0x18,{0x7f,0},{1,0},v)&&v.lo==0x7f);
+              assert(BootMmi::execute(0x28,0x18,{0xff,0},{1,0},v)&&v.lo==0xff);
+              assert(BootMmi::execute(0x28,0x19,{0,0},{1,0},v)&&v.lo==0);
+              assert(BootMmi::execute(0x28,2,a,a,v)&&v.lo==~0ull&&v.hi==~0ull);
+              assert(BootMmi::execute(8,0x12,{0x0000000200000001ull,0},{0x0000000400000003ull,0},v)&&v.lo==0x0000000100000003ull&&v.hi==0x0000000200000004ull);
+              assert(BootMmi::execute(0x34,1,{}, {0x8001,0},v)&&v.lo==2);
+              assert(BootMmi::execute(0x37,1,{}, {0x8000,0},v)&&v.lo==0xc000);
+              assert(!BootMmi::execute(9,0,a,b,v));
+              uint8_t m[8]={0x11,0x22,0x33,0x44,0x55,0x66,0x77,0x88};
+              assert(BootMmi::merge(m,4,1,true,false,0xaabbccdd)==0x2211ccdd);
+              assert(BootMmi::merge(m,4,1,false,false,0xaabbccdd)==0xaa443322);
+              assert(BootMmi::merge(m,8,7,true,false,0)==0x8877665544332211ull);
+              assert(BootMmi::merge(m,8,0,false,false,0)==0x8877665544332211ull);
+              BootMmi::merge(m,4,1,true,true,0xaabbccdd);
+              assert(m[0]==0xbb&&m[1]==0xaa&&m[2]==0x33);
+              BootMmi::merge(m,4,2,false,true,0x12345678);
+              assert(m[2]==0x78&&m[3]==0x56&&m[4]==0x55);
+              std::puts("PASS packed integer and unaligned memory: 20 assertions");
+          }
+          CPP
+          ccache clang++ -std=c++20 -O2 -Wall -Wextra -Werror probe-build/boot-mmi-test.cpp -o probe-build/boot-mmi-test
+          probe-build/boot-mmi-test | tee ios-report/boot-mmi-tests.txt
           # Verify the reviewed synthetic function before running it without a full runtime.
           python3 - <<'PY'
           import hashlib
@@ -739,6 +880,7 @@ jobs:
           #include "boot-sync.h"
           #include "boot-overrides.h"
           #include "boot-hw.h"
+          #include "boot-mmi.h"
           #include "ps2x/iop/ps2_path.h"
           #include "emulator/core/iop_memory.h"
           #include "ps2_audio_sistema.h"
@@ -856,7 +998,7 @@ jobs:
                   struct Reg { uint64_t lo,hi; };
                   Reg g[32]={};
                   uint32_t f[32]={}, facc=0, fcr31=0, cp0[32]={};
-                  unsigned fpExecuted=0;
+                  unsigned fpExecuted=0,mmiExecuted=0,unalignedExecuted=0;
                   bool fpCondition=false;
                   for(unsigned i=1;i<32;++i) g[i]={0x1122334455667788ull,0x8877665544332211ull};
                   for(unsigned i=0;i<32;++i) f[i]=0xffffffffu;
@@ -932,7 +1074,11 @@ jobs:
                       }
                       uint64_t x=g[rs].lo,y=g[rt].lo; uint32_t imm=uint32_t(int32_t(int16_t(w)));
                       bool ok=true;
-                      if(op==0x1c && fn==0x28 && sa==16) {if(rd) g[rd]={x|y,g[rs].hi|g[rt].hi};}
+                      BootVec packed{};
+                      if(op==0x1c && BootMmi::execute(fn,sa,{x,g[rs].hi},{y,g[rt].hi},packed)){
+                          if(rd)g[rd]={packed.lo,packed.hi};
+                          ++mmiExecuted;
+                      }
                       else if((op==0 || op==0x1c) && (fn==0x11 || fn==0x13) && (w&0x001fffc0u)==0) {
                           unsigned bank=op==0x1c?1:0;if(fn==0x11) hi[bank]=x;else lo[bank]=x;
                       } else if(op==0x11 && rs==4 && (w&0x7ffu)==0) f[rd]=uint32_t(y);
@@ -981,6 +1127,19 @@ jobs:
                       }
                       else if(op==1 && rt==24) shiftBytes=(uint32_t(x)^w)&15;
                       else if(op==1 && rt==25) shiftBytes=((uint32_t(x)^w)&7)*2;
+                      else if(op==0x1a||op==0x1b||op==0x22||op==0x26||op==0x2a||op==0x2e||op==0x2c||op==0x2d) {
+                          unsigned n=(op==0x1a||op==0x1b||op==0x2c||op==0x2d)?8:4;
+                          bool left=op==0x1a||op==0x22||op==0x2a||op==0x2c;
+                          bool store=op==0x2a||op==0x2e||op==0x2c||op==0x2d;
+                          uint32_t addr=BootOverrides::physical(uint32_t(x)+imm),base=addr&~(n-1);
+                          uint8_t *mem=nullptr;
+                          if(base<=ramSize-n)mem=ee.data()+base;
+                          else if(BootHw::scratchSpan(base,n))mem=hardware.scratch.data()+(base-0x70000000u);
+                          if(!mem){reason=[NSString stringWithFormat:@"unaligned merge outside supported EE memory: 0x%08x",addr];break;}
+                          uint64_t value=BootMmi::merge(mem,n,addr&(n-1),left,store,y);
+                          if(!store)put(rt,n==4?sx(uint32_t(value)):value);
+                          ++unalignedExecuted;
+                      }
                       else if(op==0x1e || op==0x1f) {
                           uint32_t addr=BootOverrides::physical(uint32_t(x)+imm)&~15u;
                           uint8_t *mem=nullptr;
@@ -1109,7 +1268,7 @@ jobs:
                               else if(op==0x23) put(rt,sx(uint32_t(v)));else put(rt,v);
                           }
                       } else ok=false;
-                      if(!ok) {if(![reason hasPrefix:@"EE syscall"]) reason=@"unsupported instruction";break;}
+                      if(!ok) {if(![reason hasPrefix:@"EE syscall"]) reason=[NSString stringWithFormat:@"unsupported instruction op=0x%02x fn=0x%02x sa=0x%02x rs=%u rt=%u rd=%u",op,fn,sa,rs,rt,rd];break;}
                       g[0]={0,0};++executed;
                       if(executed==33) {
                           prefixOK=hi[0]==0 && hi[1]==0 && lo[0]==0 && lo[1]==0;
@@ -1137,7 +1296,7 @@ jobs:
                   [trace appendString:@"Last fetched instructions:\n"];
                   for(uint32_t i=fetchCount>32?fetchCount-32:0;i<fetchCount;++i)
                       [trace appendFormat:@"0x%08x: 0x%08x\n",recentPC[i%32],recentWord[i%32]];
-                  [trace appendFormat:@"Shift state: %u\nFPU operations: %u\nACC: 0x%08x FCR31: 0x%08x\n",shiftBytes,fpExecuted,facc,fcr31];
+                  [trace appendFormat:@"Shift state: %u\nFPU operations: %u\nMMI operations: %u\nUnaligned merge operations: %u\nACC: 0x%08x FCR31: 0x%08x\n",shiftBytes,fpExecuted,mmiExecuted,unalignedExecuted,facc,fcr31];
                   for(unsigned i=0;i<32;++i) [trace appendFormat:@"FPR %u: %08x\n",i,f[i]];
                   for(unsigned i=0;i<32;++i)
                       [trace appendFormat:@"GPR %u: %016llx:%016llx\n",i,(unsigned long long)g[i].hi,(unsigned long long)g[i].lo];
@@ -1152,7 +1311,7 @@ jobs:
                   return op==9 || (op>=10 && op<=15);
               };
               NSMutableString *details=[NSMutableString string];
-              NSMutableString *analysis=[NSMutableString stringWithFormat:@"F1-06 ELF analysis v0.21.0\nSHA-256: %@\nEntry: 0x%08x\n",sha,entry];
+              NSMutableString *analysis=[NSMutableString stringWithFormat:@"F1-06 ELF analysis v0.22.0\nSHA-256: %@\nEntry: 0x%08x\n",sha,entry];
               for(unsigned i=0;i<count;++i) {
                   size_t p=size_t(i)*phsize;
                   if(u32(ph,p)!=1 || !(u32(ph,p+24)&1)) continue;
@@ -1395,7 +1554,7 @@ jobs:
               title.numberOfLines = 0;
               [stack addArrangedSubview:title];
               UILabel *sub = [[UILabel alloc] init];
-              sub.text = @"v0.21.0  •  AOT / HARDWARE BUS";
+              sub.text = @"v0.22.0  •  AOT / PACKED CPU";
               sub.textColor = UIColor.systemTealColor;
               sub.font = [UIFont monospacedSystemFontOfSize:13 weight:UIFontWeightSemibold];
               sub.numberOfLines = 0;
@@ -1621,7 +1780,7 @@ jobs:
           info = dict(CFBundleDevelopmentRegion='en', CFBundleDisplayName='F1-06 Probe',
               CFBundleExecutable='F106Probe', CFBundleIdentifier='com.f106ios.runtimeprobe',
               CFBundleInfoDictionaryVersion='6.0', CFBundleName='F106Probe', CFBundlePackageType='APPL',
-              CFBundleShortVersionString='0.21.0', CFBundleVersion='18', MinimumOSVersion='16.0',
+              CFBundleShortVersionString='0.22.0', CFBundleVersion='19', MinimumOSVersion='16.0',
               CFBundleSupportedPlatforms=['iPhoneOS'], LSRequiresIPhoneOS=True, UIDeviceFamily=[1,2],
               UIFileSharingEnabled=True, LSSupportsOpeningDocumentsInPlace=True,
               UILaunchScreen={}, UISupportedInterfaceOrientations=['UIInterfaceOrientationPortrait','UIInterfaceOrientationLandscapeLeft','UIInterfaceOrientationLandscapeRight'],
@@ -1640,14 +1799,14 @@ jobs:
           grep -F 'GSMem::ReadCT32' ios-report/probe-symbols.txt
           grep -F 'probe_return_42_0x100000' ios-report/probe-symbols.txt
           grep -F 'RunSyntheticAot' ios-report/probe-symbols.txt
-          (cd probe-build && zip -q -r ../F1-06-iOS-v0.21.0-Probe-unsigned.ipa Payload)
-          unzip -t F1-06-iOS-v0.21.0-Probe-unsigned.ipa
+          (cd probe-build && zip -q -r ../F1-06-iOS-v0.22.0-Probe-unsigned.ipa Payload)
+          unzip -t F1-06-iOS-v0.22.0-Probe-unsigned.ipa
       - name: Upload unsigned native probe IPA
         if: ${{ steps.probe.outcome == 'success' }}
         uses: actions/upload-artifact@v4
         with:
-          name: F1-06-iOS-v0.21.0-Probe-unsigned
-          path: F1-06-iOS-v0.21.0-Probe-unsigned.ipa
+          name: F1-06-iOS-v0.22.0-Probe-unsigned
+          path: F1-06-iOS-v0.22.0-Probe-unsigned.ipa
           if-no-files-found: error
       - name: Summarize component results
         if: always()
@@ -1695,7 +1854,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: F1-06-iOS-v0.21.0-components
+          name: F1-06-iOS-v0.22.0-components
           path: ios-report/
           if-no-files-found: warn
       - name: Enforce component results
