@@ -1,4 +1,4 @@
-name: F1-06-iOS v0.22.0 - EE packed arithmetic and unaligned memory
+name: F1-06-iOS v0.23.0 - EE interrupt registration and masks
 on:
   workflow_dispatch:
     inputs:
@@ -785,6 +785,120 @@ jobs:
           CPP
           ccache clang++ -std=c++20 -O2 -Wall -Wextra -Werror probe-build/boot-mmi-test.cpp -o probe-build/boot-mmi-test
           probe-build/boot-mmi-test | tee ios-report/boot-mmi-tests.txt
+          # IRQ registration model. Actual dispatch still requires the runtime scheduler.
+          cat > probe-build/boot-irq.h <<'CPP'
+          #pragma once
+          #include <array>
+          #include <algorithm>
+          #include <cstdint>
+          #include <map>
+          #include <vector>
+          struct BootIrq {
+              struct Handler {
+                  uint32_t cause,entry,arg,gp,sp;
+                  int32_t order;
+                  bool enabled;
+              };
+              struct Controller {
+                  std::map<int32_t,Handler> handlers;
+                  uint32_t mask=0;
+                  int32_t nextId=1,head=0,tail=0;
+              };
+              std::array<Controller,2> banks{};
+              unsigned calls=0;
+              static bool handles(uint32_t id){
+                  return (id>=0x10&&id<=0x17)||
+                      (id>=0x5c&&id<=0x5f)||
+                      (id>=uint32_t(-0x5f)&&id<=uint32_t(-0x5c))||
+                      (id>=uint32_t(-0x1d)&&id<=uint32_t(-0x1a));
+              }
+              int32_t call(uint32_t id,uint32_t a0,uint32_t a1,uint32_t a2,uint32_t a3,
+                           uint32_t gp,uint32_t sp,bool validEntry){
+                  if(!handles(id))return -1;
+                  ++calls;
+                  if(id==0x10||id==0x12){
+                      auto &b=banks[id==0x12];
+                      if(a0>=32||!validEntry||b.handlers.size()>=1024||b.nextId>=0x7fffffff)return -1;
+                      int32_t n=b.nextId++;
+                      b.handlers.emplace(n,Handler{a0,a1,a3,gp,sp,a2?++b.tail:--b.head,true});
+                      return n;
+                  }
+                  if(id==0x11||id==0x13){
+                      auto &b=banks[id==0x13];
+                      auto it=b.handlers.find(int32_t(a1));
+                      if(it!=b.handlers.end()&&it->second.cause==a0)b.handlers.erase(it);
+                      return 0;
+                  }
+                  if(id>=uint32_t(-0x5f)&&id<=uint32_t(-0x5c))id=0u-id;
+                  if(id>=0x5c&&id<=0x5f){
+                      auto &b=banks[id>=0x5e];
+                      auto it=b.handlers.find(int32_t(a1));
+                      if(it!=b.handlers.end())it->second.enabled=(id&1)==0;
+                      return 0;
+                  }
+                  if(id>=uint32_t(-0x1d)&&id<=uint32_t(-0x1a))id=(0u-id)-6u;
+                  auto &b=banks[id>=0x16];
+                  if(a0<32){
+                      if((id&1)==0)b.mask|=1u<<a0;
+                      else b.mask&=~(1u<<a0);
+                  }
+                  return 0;
+              }
+              std::vector<int32_t> ready(bool dmac,uint32_t cause)const{
+                  const auto &b=banks[dmac];
+                  std::vector<int32_t> result;
+                  if(cause>=32||!(b.mask&(1u<<cause)))return result;
+                  for(const auto &kv:b.handlers)
+                      if(kv.second.enabled&&kv.second.cause==cause)result.push_back(kv.first);
+                  std::sort(result.begin(),result.end(),[&](int32_t x,int32_t y){
+                      return b.handlers.at(x).order<b.handlers.at(y).order;
+                  });
+                  return result;
+              }
+              // Do not consume or acknowledge interrupts here. Delivery is not implemented.
+              bool pending(uint32_t intStat,uint32_t dmaStat)const{
+                  return (intStat&banks[0].mask)||(dmaStat&banks[1].mask);
+              }
+          };
+          CPP
+          cat > probe-build/boot-irq-test.cpp <<'CPP'
+          #include "boot-irq.h"
+          #include <cassert>
+          #include <cstdio>
+          int main(){
+              BootIrq irq;
+              auto c=[&](uint32_t id,uint32_t a0=0,uint32_t a1=0,uint32_t a2=0,bool valid=true){
+                  return irq.call(id,a0,a1,a2,7,0x1234,0x1fff000,valid);
+              };
+              assert(!BootIrq::handles(0x18));
+              assert(!BootIrq::handles(0x60));
+              assert(c(0x10,11,0x1000)==1);
+              assert(c(0x10,11,0x2000,1)==2);
+              assert(c(0x10,11,0x3000)==3);
+              assert(c(0x12,2,0x4000)==1);
+              assert(c(0x10,32,0x5000)==-1);
+              assert(c(0x10,11,0,0,false)==-1);
+              assert(irq.banks[0].handlers.at(1).arg==7);
+              assert(irq.banks[0].handlers.at(1).gp==0x1234);
+              assert(irq.ready(false,11).empty());
+              assert(!irq.pending(1u<<11,0));
+              assert(c(0x14,11)==0);
+              assert(irq.pending(1u<<11,0));
+              assert((irq.ready(false,11)==std::vector<int32_t>{3,1,2}));
+              assert(c(0x5d,11,3)==0);
+              assert((irq.ready(false,11)==std::vector<int32_t>{1,2}));
+              assert(c(uint32_t(-0x5c),11,3)==0);
+              assert(c(0x11,10,3)==0&&irq.banks[0].handlers.count(3)==1);
+              assert(c(0x11,11,3)==0&&irq.banks[0].handlers.count(3)==0);
+              assert(c(uint32_t(-0x1b),11)==0&&!irq.pending(1u<<11,0));
+              assert(c(uint32_t(-0x1c),2)==0&&irq.pending(0,1u<<2));
+              assert(c(0x17,2)==0&&!irq.pending(0,1u<<2));
+              assert(irq.banks[1].handlers.size()==1);
+              std::puts("PASS IRQ registration, order, removal, masks: 24 assertions");
+          }
+          CPP
+          ccache clang++ -std=c++20 -O2 -Wall -Wextra -Werror probe-build/boot-irq-test.cpp -o probe-build/boot-irq-test
+          probe-build/boot-irq-test | tee ios-report/boot-irq-tests.txt
           # Verify the reviewed synthetic function before running it without a full runtime.
           python3 - <<'PY'
           import hashlib
@@ -881,6 +995,7 @@ jobs:
           #include "boot-overrides.h"
           #include "boot-hw.h"
           #include "boot-mmi.h"
+          #include "boot-irq.h"
           #include "ps2x/iop/ps2_path.h"
           #include "emulator/core/iop_memory.h"
           #include "ps2_audio_sistema.h"
@@ -1011,6 +1126,7 @@ jobs:
                   BootSync bootSync;
                   BootOverrides overrides;
                   BootHw hardware;
+                  BootIrq irq;
                   NSMutableString *hwTrace=[NSMutableString string];
                   if(!overrides.initialize(ee)) throw std::runtime_error("Guest kernel mirror initialization failed");
                   struct Invocation { Reg g[32]; uint32_t f[32],cp0[32],facc,fcr31,shift,returnPC,id,stackFloor; uint64_t hi[2],lo[2]; bool fpCondition; };
@@ -1038,7 +1154,17 @@ jobs:
                   };
                   for(unsigned step=0;step<4000000;++step) {
                       if(step) hardware.tick(1);
-                      if(hardware.irqPending()) {reason=@"EE hardware IRQ pending: needs interrupt delivery backend";break;}
+                      if(hardware.irqPending()||irq.pending(hardware.intStat,hardware.dmaStat)) {
+                          reason=@"EE hardware IRQ pending: needs interrupt delivery backend";
+                          for(unsigned bank=0;bank<2;++bank){
+                              uint32_t stat=bank?hardware.dmaStat:hardware.intStat;
+                              for(unsigned cause=0;cause<32;++cause)if(stat&(1u<<cause)){
+                                  auto ready=irq.ready(bank!=0,cause);
+                                  [hwTrace appendFormat:@"Pending %@ cause=%u enabled handlers=%zu\n",bank?@"DMAC":@"INTC",cause,ready.size()];
+                              }
+                          }
+                          break;
+                      }
                       if(pc==0 && !invocations.empty() && !delay) {
                           Reg result=g[2];Invocation parent=invocations.back();invocations.pop_back();
                           std::copy_n(parent.g,32,g);std::copy_n(parent.f,32,f);std::copy_n(parent.cp0,32,cp0);
@@ -1191,6 +1317,11 @@ jobs:
                                   if(!overrides.install(ee,a0,a1)) {reason=@"EE syscall SetSyscall rejected invalid guest handler or table index";ok=false;break;}
                                   put(2,0);
                                   if(kernelCalls<256) [kernelTrace appendFormat:@"SetSyscall index 0x%08x handler 0x%08x (guest table mirrored)\n",a0,a1];
+                              } else if(BootIrq::handles(id)) {
+                                  bool validEntry=a1!=0 && !(a1&3) && BootOverrides::span(ee,a1,4);
+                                  int32_t result=irq.call(id,a0,a1,a2,uint32_t(g[7].lo),uint32_t(g[28].lo),uint32_t(g[29].lo),validEntry);
+                                  put(2,sx(uint32_t(result)));
+                                  if(kernelCalls<256) [kernelTrace appendFormat:@"IRQ syscall 0x%08x cause=%u handler/id=0x%08x result=%d INTC mask=0x%08x DMAC mask=0x%08x\n",id,a0,a1,result,irq.banks[0].mask,irq.banks[1].mask];
                               } else if(id==0x3c && !threadReady && a1==0xffffffffu && a2>0 && a2<ramSize && a0<ramSize) {
                                   mainStack=(ramSize-a2)&~15u; stackSize=a2;
                                   if(mainStack<0x01f00000u) {reason=@"EE syscall SetupThread stack outside supported range";ok=false;break;}
@@ -1280,6 +1411,11 @@ jobs:
                   startupResult=[startupResult stringByAppendingFormat:@"\nKernel bootstrap calls: %u\nThread: %@ stack=0x%08x size=0x%08x\nHeap: %@ 0x%08x..0x%08x",kernelCalls,threadReady?@"initialized (model)":@"pending",mainStack,stackSize,heapReady?@"initialized (model)":@"pending",heapBase,heapLimit];
                   startupResult=[startupResult stringByAppendingFormat:@"\nSemaphores: %zu / event flags: %zu",bootSync.sem.size(),bootSync.events.size()];
                   startupResult=[startupResult stringByAppendingFormat:@"\nCustom syscalls: %zu / guest handlers entered: %u / returned: %u / active: %zu",overrides.handlers.size(),callbacksStarted,callbacksReturned,invocations.size()];
+                  startupResult=[startupResult stringByAppendingFormat:@"\nIRQ calls: %u / INTC handlers: %zu mask=0x%08x / DMAC handlers: %zu mask=0x%08x",irq.calls,irq.banks[0].handlers.size(),irq.banks[0].mask,irq.banks[1].handlers.size(),irq.banks[1].mask];
+                  for(unsigned bank=0;bank<2;++bank)for(const auto &kv:irq.banks[bank].handlers){
+                      const auto &h=kv.second;
+                      [kernelTrace appendFormat:@"Registered %@ id=%d cause=%u entry=0x%08x arg=0x%08x GP=0x%08x SP=0x%08x enabled=%@ order=%d\n",bank?@"DMAC":@"INTC",kv.first,h.cause,h.entry,h.arg,h.gp,h.sp,h.enabled?@"YES":@"NO",h.order];
+                  }
                   for(const auto &kv:overrides.handlers) [kernelTrace appendFormat:@"Registered syscall 0x%08x -> 0x%08x\n",kv.first,kv.second];
                   startupResult=[startupResult stringByAppendingFormat:@"\nHardware reads: %llu writes: %llu / INTC stat=0x%08x mask=0x%08x / DMAC stat=0x%08x mask=0x%08x",(unsigned long long)hardware.reads,(unsigned long long)hardware.writes,hardware.intStat,hardware.intMask,hardware.dmaStat,hardware.dmaMask];
                   for(unsigned i=0;i<4;++i) [hwTrace appendFormat:@"Timer %u count=0x%04x mode=0x%03x compare=0x%04x\n",i,hardware.timer[i].count,hardware.timer[i].mode,hardware.timer[i].compare];
@@ -1311,7 +1447,7 @@ jobs:
                   return op==9 || (op>=10 && op<=15);
               };
               NSMutableString *details=[NSMutableString string];
-              NSMutableString *analysis=[NSMutableString stringWithFormat:@"F1-06 ELF analysis v0.22.0\nSHA-256: %@\nEntry: 0x%08x\n",sha,entry];
+              NSMutableString *analysis=[NSMutableString stringWithFormat:@"F1-06 ELF analysis v0.23.0\nSHA-256: %@\nEntry: 0x%08x\n",sha,entry];
               for(unsigned i=0;i<count;++i) {
                   size_t p=size_t(i)*phsize;
                   if(u32(ph,p)!=1 || !(u32(ph,p+24)&1)) continue;
@@ -1554,7 +1690,7 @@ jobs:
               title.numberOfLines = 0;
               [stack addArrangedSubview:title];
               UILabel *sub = [[UILabel alloc] init];
-              sub.text = @"v0.22.0  •  AOT / PACKED CPU";
+              sub.text = @"v0.23.0  •  AOT / INTERRUPT SETUP";
               sub.textColor = UIColor.systemTealColor;
               sub.font = [UIFont monospacedSystemFontOfSize:13 weight:UIFontWeightSemibold];
               sub.numberOfLines = 0;
@@ -1780,7 +1916,7 @@ jobs:
           info = dict(CFBundleDevelopmentRegion='en', CFBundleDisplayName='F1-06 Probe',
               CFBundleExecutable='F106Probe', CFBundleIdentifier='com.f106ios.runtimeprobe',
               CFBundleInfoDictionaryVersion='6.0', CFBundleName='F106Probe', CFBundlePackageType='APPL',
-              CFBundleShortVersionString='0.22.0', CFBundleVersion='19', MinimumOSVersion='16.0',
+              CFBundleShortVersionString='0.23.0', CFBundleVersion='20', MinimumOSVersion='16.0',
               CFBundleSupportedPlatforms=['iPhoneOS'], LSRequiresIPhoneOS=True, UIDeviceFamily=[1,2],
               UIFileSharingEnabled=True, LSSupportsOpeningDocumentsInPlace=True,
               UILaunchScreen={}, UISupportedInterfaceOrientations=['UIInterfaceOrientationPortrait','UIInterfaceOrientationLandscapeLeft','UIInterfaceOrientationLandscapeRight'],
@@ -1799,14 +1935,14 @@ jobs:
           grep -F 'GSMem::ReadCT32' ios-report/probe-symbols.txt
           grep -F 'probe_return_42_0x100000' ios-report/probe-symbols.txt
           grep -F 'RunSyntheticAot' ios-report/probe-symbols.txt
-          (cd probe-build && zip -q -r ../F1-06-iOS-v0.22.0-Probe-unsigned.ipa Payload)
-          unzip -t F1-06-iOS-v0.22.0-Probe-unsigned.ipa
+          (cd probe-build && zip -q -r ../F1-06-iOS-v0.23.0-Probe-unsigned.ipa Payload)
+          unzip -t F1-06-iOS-v0.23.0-Probe-unsigned.ipa
       - name: Upload unsigned native probe IPA
         if: ${{ steps.probe.outcome == 'success' }}
         uses: actions/upload-artifact@v4
         with:
-          name: F1-06-iOS-v0.22.0-Probe-unsigned
-          path: F1-06-iOS-v0.22.0-Probe-unsigned.ipa
+          name: F1-06-iOS-v0.23.0-Probe-unsigned
+          path: F1-06-iOS-v0.23.0-Probe-unsigned.ipa
           if-no-files-found: error
       - name: Summarize component results
         if: always()
@@ -1854,7 +1990,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: F1-06-iOS-v0.22.0-components
+          name: F1-06-iOS-v0.23.0-components
           path: ios-report/
           if-no-files-found: warn
       - name: Enforce component results
