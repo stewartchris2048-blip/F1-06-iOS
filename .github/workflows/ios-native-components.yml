@@ -1,4 +1,4 @@
-name: F1-06-iOS v0.23.0 - EE interrupt registration and masks
+name: F1-06-iOS v0.24.0 - EE COP0 exception return and timer control
 on:
   workflow_dispatch:
     inputs:
@@ -899,6 +899,90 @@ jobs:
           CPP
           ccache clang++ -std=c++20 -O2 -Wall -Wextra -Werror probe-build/boot-irq-test.cpp -o probe-build/boot-irq-test
           probe-build/boot-irq-test | tee ios-report/boot-irq-tests.txt
+          # Limited COP0 control state for the direct-mapped startup probe.
+          cat > probe-build/boot-cop0.h <<'CPP'
+          #pragma once
+          #include <cstdint>
+          struct BootCop0 {
+              static constexpr uint32_t statusMask=0xff57ffffu;
+              static constexpr uint32_t ie=1,exl=2,erl=4,eie=0x10000u;
+              static bool readable(unsigned reg){
+                  return reg==9||reg==11||reg==12||reg==13||reg==14||reg==30;
+              }
+              static bool write(uint32_t (&c)[32],unsigned reg,uint32_t v){
+                  switch(reg){
+                  case 9:c[9]=v;return true;
+                  case 11:c[11]=v;c[13]&=~0x8000u;return true;
+                  case 12:c[12]=v&statusMask;return true;
+                  case 13:c[13]=(c[13]&~0x300u)|(v&0x300u);return true;
+                  case 14:case 30:c[reg]=v;return true;
+                  default:return false;
+                  }
+              }
+              static void tick(uint32_t (&c)[32],bool intc,bool dmac){
+                  // One virtual count increment per fetched instruction, not real timing.
+                  if(++c[9]==c[11])c[13]|=0x8000u;
+                  c[13]=(c[13]&~0xc00u)|(intc?0x400u:0)|(dmac?0x800u:0);
+              }
+              static bool pending(const uint32_t (&c)[32]){
+                  return (c[12]&(ie|eie))==(ie|eie)&&!(c[12]&(exl|erl))&&(c[12]&c[13]&0xff00u);
+              }
+              static bool directMode(const uint32_t (&c)[32]){
+                  // Reject user/supervisor addressing until TLB and privilege integration.
+                  return (c[12]&(exl|erl))||!(c[12]&0x18u);
+              }
+              static bool setInterrupt(uint32_t (&c)[32],bool enable){
+                  if(!directMode(c))return false;
+                  if(enable)c[12]|=eie;else c[12]&=~eie;
+                  return true;
+              }
+              static bool returnTarget(const uint32_t (&c)[32],uint32_t &pc){
+                  if(c[12]&erl)pc=c[30];
+                  else if(c[12]&exl)pc=c[14];
+                  else return false;
+                  return (pc&3u)==0;
+              }
+              static void completeReturn(uint32_t (&c)[32]){
+                  if(c[12]&erl)c[12]&=~erl;else c[12]&=~exl;
+              }
+          };
+          CPP
+          cat > probe-build/boot-cop0-test.cpp <<'CPP'
+          #include "boot-cop0.h"
+          #include <cassert>
+          #include <cstdio>
+          int main(){
+              uint32_t c[32]={},pc=0;
+              assert(BootCop0::readable(30)&&!BootCop0::readable(31));
+              assert(!BootCop0::write(c,15,1));
+              assert(BootCop0::write(c,12,0xffffffffu)&&c[12]==BootCop0::statusMask);
+              assert(BootCop0::write(c,12,4));
+              assert(BootCop0::write(c,30,0x1000));
+              assert(BootCop0::returnTarget(c,pc)&&pc==0x1000);
+              BootCop0::completeReturn(c);assert(c[12]==0);
+              assert(!BootCop0::returnTarget(c,pc));
+              assert(BootCop0::write(c,12,6));
+              assert(BootCop0::write(c,14,0x2000));
+              assert(BootCop0::returnTarget(c,pc)&&pc==0x1000);
+              BootCop0::completeReturn(c);assert(c[12]==2);
+              assert(BootCop0::returnTarget(c,pc)&&pc==0x2000);
+              BootCop0::completeReturn(c);assert(c[12]==0);
+              assert(BootCop0::write(c,12,0x401));
+              BootCop0::tick(c,true,false);assert((c[13]&0xc00)==0x400);
+              assert(!BootCop0::pending(c));
+              assert(BootCop0::setInterrupt(c,true)&&BootCop0::pending(c));
+              assert(BootCop0::write(c,12,c[12]|2)&&!BootCop0::pending(c));
+              assert(BootCop0::write(c,12,0x10001|0x8000));
+              assert(BootCop0::write(c,9,10)&&BootCop0::write(c,11,11));
+              BootCop0::tick(c,false,false);assert(c[9]==11&&BootCop0::pending(c));
+              assert(BootCop0::write(c,11,12)&&!BootCop0::pending(c));
+              assert(BootCop0::write(c,13,0xffffffffu)&&(c[13]&0x300)==0x300);
+              assert(BootCop0::write(c,12,0x10)&&!BootCop0::directMode(c));
+              std::puts("PASS COP0 control, IRQ gating and exception return: 25 assertions");
+          }
+          CPP
+          ccache clang++ -std=c++20 -O2 -Wall -Wextra -Werror probe-build/boot-cop0-test.cpp -o probe-build/boot-cop0-test
+          probe-build/boot-cop0-test | tee ios-report/boot-cop0-tests.txt
           # Verify the reviewed synthetic function before running it without a full runtime.
           python3 - <<'PY'
           import hashlib
@@ -996,6 +1080,7 @@ jobs:
           #include "boot-hw.h"
           #include "boot-mmi.h"
           #include "boot-irq.h"
+          #include "boot-cop0.h"
           #include "ps2x/iop/ps2_path.h"
           #include "emulator/core/iop_memory.h"
           #include "ps2_audio_sistema.h"
@@ -1113,7 +1198,7 @@ jobs:
                   struct Reg { uint64_t lo,hi; };
                   Reg g[32]={};
                   uint32_t f[32]={}, facc=0, fcr31=0, cp0[32]={};
-                  unsigned fpExecuted=0,mmiExecuted=0,unalignedExecuted=0;
+                  unsigned fpExecuted=0,mmiExecuted=0,unalignedExecuted=0,cop0Executed=0,exceptionReturns=0;
                   bool fpCondition=false;
                   for(unsigned i=1;i<32;++i) g[i]={0x1122334455667788ull,0x8877665544332211ull};
                   for(unsigned i=0;i<32;++i) f[i]=0xffffffffu;
@@ -1154,7 +1239,9 @@ jobs:
                   };
                   for(unsigned step=0;step<4000000;++step) {
                       if(step) hardware.tick(1);
-                      if(hardware.irqPending()||irq.pending(hardware.intStat,hardware.dmaStat)) {
+                      BootCop0::tick(cp0,(hardware.intStat&(hardware.intMask|irq.banks[0].mask))!=0,
+                          (hardware.dmaStat&(hardware.dmaMask|irq.banks[1].mask))!=0);
+                      if(!delay && BootCop0::pending(cp0)) {
                           reason=@"EE hardware IRQ pending: needs interrupt delivery backend";
                           for(unsigned bank=0;bank<2;++bank){
                               uint32_t stat=bank?hardware.dmaStat:hardware.intStat;
@@ -1245,11 +1332,26 @@ jobs:
                           else {reason=@"FPU operation needs exact EE semantics";break;}
                       } else if(op==0x11 && rs==20 && fn==0x20) {
                           if(!fpWrite(double(int32_t(f[rd])),f[sa])) {reason=@"FPU conversion unsupported";break;} ++fpExecuted;
-                      } else if(op==0x10 && (rs==0||rs==4) && (w&0x7ffu)==0 && (rd==9||rd==12||rd==13||rd==14)) {
-                          // Count is a diagnostic instruction count; control writes are shadowed only.
-                          if(rs==0) put(rt,sx(rd==9?executed:cp0[rd]));
-                          else if(rd==12||rd==13) {reason=@"COP0 control write requires kernel integration";break;}
-                          else cp0[rd]=uint32_t(y);
+                      } else if(op==0x10 && (rs==0||rs==4) && (w&0x7ffu)==0 && BootCop0::readable(rd)) {
+                          if(rs==0)put(rt,sx(cp0[rd]));
+                          else {
+                              if(!BootCop0::write(cp0,rd,uint32_t(y))){reason=@"Unsupported COP0 write";break;}
+                              if(!BootCop0::directMode(cp0)){reason=@"COP0 privilege change requires TLB integration";break;}
+                              if(cop0Executed<256)[hwTrace appendFormat:@"PC 0x%08x COP0 write r%u=0x%08x\n",pc,rd,cp0[rd]];
+                          }
+                          ++cop0Executed;
+                      } else if(op==0x10 && rs==16 && (w&0x001fffc0u)==0 && (fn==0x38||fn==0x39)) {
+                          if(!BootCop0::setInterrupt(cp0,fn==0x38)){reason=@"COP0 EI/DI requires privilege integration";break;}
+                          ++cop0Executed;
+                      } else if(op==0x10 && rs==16 && (w&0x001fffc0u)==0 && fn==0x18) {
+                          uint32_t dest=0;
+                          if(delay||!BootCop0::returnTarget(cp0,dest)||!dest||!BootOverrides::span(ee,dest,4)){
+                              reason=@"COP0 ERET requires valid exception state and guest target";break;
+                          }
+                          BootCop0::completeReturn(cp0);
+                          if(!BootCop0::directMode(cp0)){reason=@"COP0 ERET to non-kernel mode requires TLB integration";break;}
+                          if(exceptionReturns<256)[hwTrace appendFormat:@"PC 0x%08x ERET -> 0x%08x status=0x%08x\n",pc,dest,cp0[12]];
+                          ++cop0Executed;++exceptionReturns;++executed;pc=dest;continue;
                       }
                       else if(op==1 && rt==24) shiftBytes=(uint32_t(x)^w)&15;
                       else if(op==1 && rt==25) shiftBytes=((uint32_t(x)^w)&7)*2;
@@ -1419,6 +1521,7 @@ jobs:
                   for(const auto &kv:overrides.handlers) [kernelTrace appendFormat:@"Registered syscall 0x%08x -> 0x%08x\n",kv.first,kv.second];
                   startupResult=[startupResult stringByAppendingFormat:@"\nHardware reads: %llu writes: %llu / INTC stat=0x%08x mask=0x%08x / DMAC stat=0x%08x mask=0x%08x",(unsigned long long)hardware.reads,(unsigned long long)hardware.writes,hardware.intStat,hardware.intMask,hardware.dmaStat,hardware.dmaMask];
                   for(unsigned i=0;i<4;++i) [hwTrace appendFormat:@"Timer %u count=0x%04x mode=0x%03x compare=0x%04x\n",i,hardware.timer[i].count,hardware.timer[i].mode,hardware.timer[i].compare];
+                  startupResult=[startupResult stringByAppendingFormat:@"\nCOP0 operations: %u / ERET: %u / Status=0x%08x Cause=0x%08x EPC=0x%08x ErrorEPC=0x%08x Count=0x%08x Compare=0x%08x",cop0Executed,exceptionReturns,cp0[12],cp0[13],cp0[14],cp0[30],cp0[9],cp0[11]];
                   [trace appendString:kernelTrace];
                   [trace appendString:@"Hardware trace (bounded):\n"];
                   [trace appendString:hwTrace];
@@ -1447,7 +1550,7 @@ jobs:
                   return op==9 || (op>=10 && op<=15);
               };
               NSMutableString *details=[NSMutableString string];
-              NSMutableString *analysis=[NSMutableString stringWithFormat:@"F1-06 ELF analysis v0.23.0\nSHA-256: %@\nEntry: 0x%08x\n",sha,entry];
+              NSMutableString *analysis=[NSMutableString stringWithFormat:@"F1-06 ELF analysis v0.24.0\nSHA-256: %@\nEntry: 0x%08x\n",sha,entry];
               for(unsigned i=0;i<count;++i) {
                   size_t p=size_t(i)*phsize;
                   if(u32(ph,p)!=1 || !(u32(ph,p+24)&1)) continue;
@@ -1690,7 +1793,7 @@ jobs:
               title.numberOfLines = 0;
               [stack addArrangedSubview:title];
               UILabel *sub = [[UILabel alloc] init];
-              sub.text = @"v0.23.0  •  AOT / INTERRUPT SETUP";
+              sub.text = @"v0.24.0  •  AOT / COP0 CONTROL";
               sub.textColor = UIColor.systemTealColor;
               sub.font = [UIFont monospacedSystemFontOfSize:13 weight:UIFontWeightSemibold];
               sub.numberOfLines = 0;
@@ -1916,7 +2019,7 @@ jobs:
           info = dict(CFBundleDevelopmentRegion='en', CFBundleDisplayName='F1-06 Probe',
               CFBundleExecutable='F106Probe', CFBundleIdentifier='com.f106ios.runtimeprobe',
               CFBundleInfoDictionaryVersion='6.0', CFBundleName='F106Probe', CFBundlePackageType='APPL',
-              CFBundleShortVersionString='0.23.0', CFBundleVersion='20', MinimumOSVersion='16.0',
+              CFBundleShortVersionString='0.24.0', CFBundleVersion='21', MinimumOSVersion='16.0',
               CFBundleSupportedPlatforms=['iPhoneOS'], LSRequiresIPhoneOS=True, UIDeviceFamily=[1,2],
               UIFileSharingEnabled=True, LSSupportsOpeningDocumentsInPlace=True,
               UILaunchScreen={}, UISupportedInterfaceOrientations=['UIInterfaceOrientationPortrait','UIInterfaceOrientationLandscapeLeft','UIInterfaceOrientationLandscapeRight'],
@@ -1935,14 +2038,14 @@ jobs:
           grep -F 'GSMem::ReadCT32' ios-report/probe-symbols.txt
           grep -F 'probe_return_42_0x100000' ios-report/probe-symbols.txt
           grep -F 'RunSyntheticAot' ios-report/probe-symbols.txt
-          (cd probe-build && zip -q -r ../F1-06-iOS-v0.23.0-Probe-unsigned.ipa Payload)
-          unzip -t F1-06-iOS-v0.23.0-Probe-unsigned.ipa
+          (cd probe-build && zip -q -r ../F1-06-iOS-v0.24.0-Probe-unsigned.ipa Payload)
+          unzip -t F1-06-iOS-v0.24.0-Probe-unsigned.ipa
       - name: Upload unsigned native probe IPA
         if: ${{ steps.probe.outcome == 'success' }}
         uses: actions/upload-artifact@v4
         with:
-          name: F1-06-iOS-v0.23.0-Probe-unsigned
-          path: F1-06-iOS-v0.23.0-Probe-unsigned.ipa
+          name: F1-06-iOS-v0.24.0-Probe-unsigned
+          path: F1-06-iOS-v0.24.0-Probe-unsigned.ipa
           if-no-files-found: error
       - name: Summarize component results
         if: always()
@@ -1990,7 +2093,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: F1-06-iOS-v0.23.0-components
+          name: F1-06-iOS-v0.24.0-components
           path: ios-report/
           if-no-files-found: warn
       - name: Enforce component results
