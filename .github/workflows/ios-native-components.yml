@@ -1,4 +1,4 @@
-name: F1-06-iOS v0.24.0 - EE COP0 exception return and timer control
+name: F1-06-iOS v0.25.0 - Full runtime integration experiment
 on:
   workflow_dispatch:
     inputs:
@@ -1550,7 +1550,7 @@ jobs:
                   return op==9 || (op>=10 && op<=15);
               };
               NSMutableString *details=[NSMutableString string];
-              NSMutableString *analysis=[NSMutableString stringWithFormat:@"F1-06 ELF analysis v0.24.0\nSHA-256: %@\nEntry: 0x%08x\n",sha,entry];
+              NSMutableString *analysis=[NSMutableString stringWithFormat:@"F1-06 ELF analysis v0.25.0\nSHA-256: %@\nEntry: 0x%08x\n",sha,entry];
               for(unsigned i=0;i<count;++i) {
                   size_t p=size_t(i)*phsize;
                   if(u32(ph,p)!=1 || !(u32(ph,p+24)&1)) continue;
@@ -1793,7 +1793,7 @@ jobs:
               title.numberOfLines = 0;
               [stack addArrangedSubview:title];
               UILabel *sub = [[UILabel alloc] init];
-              sub.text = @"v0.24.0  •  AOT / COP0 CONTROL";
+              sub.text = @"v0.25.0  •  AOT / RUNTIME BASELINE";
               sub.textColor = UIColor.systemTealColor;
               sub.font = [UIFont monospacedSystemFontOfSize:13 weight:UIFontWeightSemibold];
               sub.numberOfLines = 0;
@@ -2019,7 +2019,7 @@ jobs:
           info = dict(CFBundleDevelopmentRegion='en', CFBundleDisplayName='F1-06 Probe',
               CFBundleExecutable='F106Probe', CFBundleIdentifier='com.f106ios.runtimeprobe',
               CFBundleInfoDictionaryVersion='6.0', CFBundleName='F106Probe', CFBundlePackageType='APPL',
-              CFBundleShortVersionString='0.24.0', CFBundleVersion='21', MinimumOSVersion='16.0',
+              CFBundleShortVersionString='0.25.0', CFBundleVersion='22', MinimumOSVersion='16.0',
               CFBundleSupportedPlatforms=['iPhoneOS'], LSRequiresIPhoneOS=True, UIDeviceFamily=[1,2],
               UIFileSharingEnabled=True, LSSupportsOpeningDocumentsInPlace=True,
               UILaunchScreen={}, UISupportedInterfaceOrientations=['UIInterfaceOrientationPortrait','UIInterfaceOrientationLandscapeLeft','UIInterfaceOrientationLandscapeRight'],
@@ -2038,14 +2038,262 @@ jobs:
           grep -F 'GSMem::ReadCT32' ios-report/probe-symbols.txt
           grep -F 'probe_return_42_0x100000' ios-report/probe-symbols.txt
           grep -F 'RunSyntheticAot' ios-report/probe-symbols.txt
-          (cd probe-build && zip -q -r ../F1-06-iOS-v0.24.0-Probe-unsigned.ipa Payload)
-          unzip -t F1-06-iOS-v0.24.0-Probe-unsigned.ipa
+          (cd probe-build && zip -q -r ../F1-06-iOS-v0.25.0-Probe-unsigned.ipa Payload)
+          unzip -t F1-06-iOS-v0.25.0-Probe-unsigned.ipa
       - name: Upload unsigned native probe IPA
         if: ${{ steps.probe.outcome == 'success' }}
         uses: actions/upload-artifact@v4
         with:
-          name: F1-06-iOS-v0.24.0-Probe-unsigned
-          path: F1-06-iOS-v0.24.0-Probe-unsigned.ipa
+          name: F1-06-iOS-v0.25.0-Probe-unsigned
+          path: F1-06-iOS-v0.25.0-Probe-unsigned.ipa
+          if-no-files-found: error
+      - name: Link full runtime with explicit headless iOS host adapter
+        id: fulllink
+        if: ${{ steps.probe.outcome == 'success' }}
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          mkdir -p runtime-smoke/Payload/F106Runtime.app
+          # Test-only host adapter. No display, audio or controller support.
+          cat > runtime-smoke/headless.cpp <<'CPP'
+          #include "raylib.h"
+          #include <chrono>
+          #include <cstdlib>
+          #include <thread>
+          #include <cstdio>
+          extern "C" {
+          bool IsWindowReady(){return false;}
+          void CloseWindow(){}
+          void InitWindow(int,int,const char*){std::fputs("headless: window unavailable\n",stderr);}
+          void SetConfigFlags(unsigned int){}
+          bool WindowShouldClose(){return true;}
+          void SetTargetFPS(int){}
+          int GetScreenWidth(){return 640;}
+          int GetScreenHeight(){return 480;}
+          void BeginDrawing(){}
+          void EndDrawing(){}
+          void ClearBackground(Color){}
+          void DrawTexturePro(Texture2D,Rectangle,Rectangle,Vector2,float,Color){}
+          Image GenImageColor(int,int,Color){return {};}
+          Texture2D LoadTextureFromImage(Image){return {};}
+          void UpdateTexture(Texture2D,const void*){}
+          void UnloadTexture(Texture2D){}
+          void UnloadImage(Image i){std::free(i.data);}
+          bool IsAudioDeviceReady(){return false;}
+          void InitAudioDevice(){}
+          void CloseAudioDevice(){}
+          Sound LoadSoundFromWave(Wave){return {};}
+          bool IsSoundPlaying(Sound){return false;}
+          void PlaySound(Sound){}
+          void StopSound(Sound){}
+          void UnloadSound(Sound){}
+          void SetSoundPitch(Sound,float){}
+          void SetSoundVolume(Sound,float){}
+          bool IsGamepadAvailable(int){return false;}
+          bool IsGamepadButtonDown(int,int){return false;}
+          float GetGamepadAxisMovement(int,int){return 0;}
+          bool IsKeyDown(int){return false;}
+          double GetTime(){
+              static const auto start=std::chrono::steady_clock::now();
+              return std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count();
+          }
+          float GetFrameTime(){return 0;}
+          void WaitTime(double t){if(t>0)std::this_thread::sleep_for(std::chrono::duration<double>(t));}
+          }
+          CPP
+          cat > runtime-smoke/main.mm <<'OBJC'
+          #import <UIKit/UIKit.h>
+          #include "ps2_runtime.h"
+          #include <memory>
+          #include <sstream>
+          #include <stdexcept>
+          static NSString *RunRuntimeSmoke(){
+              std::ostringstream report;
+              report<<"v0.25.0 full runtime integration smoke\nHeadless host: no display, audio or input.\n";
+              try {
+                  auto rt=std::make_unique<PS2Runtime>();
+                  report<<"PASS runtime construction\n";
+                  if(!rt->memory().initialize()||!rt->syncCoreSubsystems())
+                      throw std::runtime_error("memory / GS / IOP binding failed");
+                  report<<"PASS original memory and subsystem initialization\n";
+                  NSString *elf=[NSBundle.mainBundle pathForResource:@"probe" ofType:@"elf"];
+                  if(!elf||!rt->loadELF(elf.fileSystemRepresentation))
+                      throw std::runtime_error("synthetic ELF load failed");
+                  report<<"PASS original ELF loader\n";
+                  auto *ram=rt->memory().getRDRAM();
+                  rt->initializeEeKernelState(ram);
+                  auto &ctx=rt->cpu();
+                  constexpr uint32_t addr=0x00200000;
+                  rt->Store32(ram,&ctx,addr,0x12345678u);
+                  if(rt->Load32(ram,&ctx,addr)!=0x12345678u)
+                      throw std::runtime_error("runtime memory roundtrip failed");
+                  report<<"PASS runtime memory read/write\n";
+                  rt->configureGuestHeap(0x00300000,0x00400000);
+                  auto allocation=rt->guestMalloc(256,16);
+                  if(allocation<0x00300000||allocation>=0x00400000||(allocation&15))
+                      throw std::runtime_error("runtime heap allocation failed");
+                  rt->guestFree(allocation);
+                  report<<"PASS runtime heap allocate/free\n";
+                  auto fn=rt->lookupFunction(ctx.pc);
+                  if(!fn)throw std::runtime_error("generated entry missing");
+                  ctx.r[31]=_mm_set_epi64x(0,0x00102000);
+                  fn(ram,&ctx,rt.get());
+                  if(getRegU32(&ctx,2)!=42||ctx.pc!=0x00102000)
+                      throw std::runtime_error("generated function result mismatch");
+                  report<<"PASS generated native function with real runtime pointer\n";
+                  report<<"PASS runtime smoke (synthetic only)\n";
+              }catch(const std::exception &e){report<<"FAIL "<<e.what()<<"\n";}
+              catch(...){report<<"FAIL unknown exception\n";}
+              auto result=report.str();
+              return [NSString stringWithUTF8String:result.c_str()];
+          }
+          @interface SmokeController:UIViewController
+          @end
+          @implementation SmokeController
+          - (void)viewDidLoad {
+              [super viewDidLoad];
+              self.view.backgroundColor=UIColor.systemBackgroundColor;
+              UITextView *log=[[UITextView alloc]init];
+              log.translatesAutoresizingMaskIntoConstraints=NO;
+              log.editable=NO;
+              log.font=[UIFont monospacedSystemFontOfSize:14 weight:UIFontWeightRegular];
+              log.text=@"Full runtime smoke test — synthetic ELF only.";
+              [self.view addSubview:log];
+              UILayoutGuide *g=self.view.safeAreaLayoutGuide;
+              [NSLayoutConstraint activateConstraints:@[
+                  [log.topAnchor constraintEqualToAnchor:g.topAnchor constant:12],
+                  [log.bottomAnchor constraintEqualToAnchor:g.bottomAnchor constant:-12],
+                  [log.leadingAnchor constraintEqualToAnchor:g.leadingAnchor constant:12],
+                  [log.trailingAnchor constraintEqualToAnchor:g.trailingAnchor constant:-12]]];
+              dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
+                  NSString *result=RunRuntimeSmoke();
+                  NSURL *docs=[NSFileManager.defaultManager URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask].firstObject;
+                  if(docs)[result writeToURL:[docs URLByAppendingPathComponent:@"Runtime-smoke.txt"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
+                  dispatch_async(dispatch_get_main_queue(), ^{log.text=result;});
+              });
+          }
+          @end
+          @interface SmokeScene:UIResponder<UIWindowSceneDelegate>
+          @property(nonatomic,strong) UIWindow *window;
+          @end
+          @implementation SmokeScene
+          - (void)scene:(UIScene*)scene willConnectToSession:(UISceneSession*)session options:(UISceneConnectionOptions*)options {
+              if(![scene isKindOfClass:UIWindowScene.class])return;
+              self.window=[[UIWindow alloc]initWithWindowScene:(UIWindowScene*)scene];
+              self.window.rootViewController=[SmokeController new];
+              [self.window makeKeyAndVisible];
+          }
+          @end
+          @interface SmokeApp:UIResponder<UIApplicationDelegate>
+          @end
+          @implementation SmokeApp
+          @end
+          int main(int argc,char **argv){@autoreleasepool{return UIApplicationMain(argc,argv,nil,NSStringFromClass(SmokeApp.class));}}
+          OBJC
+          sdk=$(xcrun --sdk iphoneos --show-sdk-path)
+          root="$PWD/third_party/PS2Recomp"
+          clang="$(xcrun --sdk iphoneos --find clang++)"
+          flags=(-arch arm64 -isysroot "$sdk" -miphoneos-version-min=16.0 -std=c++20 -O2 -DUSE_SSE2NEON -I"$PWD/build-ios-runtime/_deps/sse2neon-src" -I"$root/ps2xRuntime/include" -I"$root/ps2xIOP/include" -I"$root/ps2xRuntime/src/lib/Kernel" -I"$PWD/build-host-runtime/_deps/raylib-src/src")
+          ccache "$clang" "${flags[@]}" -c runtime-smoke/headless.cpp -o runtime-smoke/headless.o 2>&1 | tee ios-report/full-runtime-adapter.log
+          ccache "$clang" "${flags[@]}" -fobjc-arc -c runtime-smoke/main.mm -o runtime-smoke/main.o 2>&1 | tee ios-report/full-runtime-compile.log
+          app=runtime-smoke/Payload/F106Runtime.app
+          "$clang" "${flags[@]}" runtime-smoke/main.o runtime-smoke/headless.o \
+            ios-report/libsynthetic_aot.a build-ios-runtime/ps2xRuntime/libps2_runtime.a build-ios-iop/libps2_iop.a \
+            -framework UIKit -framework Foundation -framework CoreGraphics -framework AVFoundation -framework GameController \
+            -Wl,-map,ios-report/full-runtime-link-map.txt -o "$app/F106Runtime" 2>&1 | tee ios-report/full-runtime-link.log
+          xcrun lipo "$app/F106Runtime" -verify_arch arm64
+          xcrun vtool -show-build "$app/F106Runtime" | tee ios-report/full-runtime-platform.txt
+          grep -E 'platform IOS
+        if: always()
+        env:
+          IOP: ${{ steps.iop.outcome }}
+          RECOMP: ${{ steps.recompiler.outcome }}
+          RUNTIME: ${{ steps.runtime.outcome }}
+          IOS_RUNTIME: ${{ steps.iosruntime.outcome }}
+          PROBE: ${{ steps.probe.outcome }}
+          AOT: ${{ steps.aot.outcome }}
+          FULL_LINK: ${{ steps.fulllink.outcome }}
+        run: |
+          mkdir -p ios-report
+          {
+            echo "iPhone IOP static library: $IOP"
+            echo "Host static recompiler: $RECOMP"
+            echo "macOS ARM64 core runtime: $RUNTIME"
+            echo "iPhone SDK runtime archive (compile only): $IOS_RUNTIME"
+            echo "Unsigned component probe IPA: $PROBE"
+            echo "Synthetic ELF static recompilation / iOS object compilation: $AOT"
+            echo "Synthetic function linked into probe when IPA succeeds; on-device execution requires user test."
+            echo "Full runtime headless synthetic smoke IPA link: $FULL_LINK (optional experiment)"
+            echo "No commercial game ELF or gameplay tested; full runtime smoke execution requires device test."
+          } | tee ios-report/result.txt | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Audit existing runtime kernel integration surface
+        if: always()
+        run: |
+          mkdir -p ios-report
+          root=third_party/PS2Recomp/ps2xRuntime
+          {
+            echo "Pinned upstream kernel and scheduler entry points (not linked to probe yet)"
+            grep -nE 'void CreateSema|void WaitSema|void CreateEventFlag' "$root/src/lib/Kernel/Syscalls/Sync.cpp" || true
+            grep -nE 'PS2Memory::(advanceEeTimers|readIORegister|writeIORegister|processPendingTransfers)' "$root/src/lib/ps2_memory.cpp" || true
+            grep -nE 'void SetupThread|void SetupHeap|setupCurrentThread|bindMainContextForSyscall|configureGuestHeap' "$root/src/lib/Kernel/Syscalls/System.cpp" || true
+            grep -nE 'handleSyscall|initializeEeKernelState|eeScheduler|configureGuestHeap|loadELF|bool initialize' "$root/include/ps2_runtime.h" || true
+            if test -f build-ios-runtime/ps2xRuntime/libps2_runtime.a; then
+              xcrun nm -C build-ios-runtime/ps2xRuntime/libps2_runtime.a | grep -E 'SetupThread|SetupHeap|CreateSema|SetSyscall|PS2Runtime::handleSyscall|PS2Runtime::initializeEeKernelState|PS2Runtime::setEeSyscallOverride' || true
+              xcrun nm -u build-ios-runtime/ps2xRuntime/libps2_runtime.a > ios-report/runtime-undefined-symbols.txt || true
+            fi
+          } > ios-report/kernel-integration.txt
+      - name: Compiler cache statistics
+        if: always()
+        run: |
+          mkdir -p ios-report
+          ccache --show-stats | tee ios-report/ccache.txt | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Upload component reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: F1-06-iOS-v0.25.0-components
+          path: ios-report/
+          if-no-files-found: warn
+      - name: Enforce component results
+        if: always()
+        env:
+          IOP: ${{ steps.iop.outcome }}
+          RECOMP: ${{ steps.recompiler.outcome }}
+          RUNTIME: ${{ steps.runtime.outcome }}
+          IOS_RUNTIME: ${{ steps.iosruntime.outcome }}
+          PROBE: ${{ steps.probe.outcome }}
+          AOT: ${{ steps.aot.outcome }}
+        run: |
+          test "$IOP" = success
+          test "$RECOMP" = success
+          test "$RUNTIME" = success || test "$RUNTIME" = skipped
+          test "$IOS_RUNTIME" = success || { test "$RUNTIME" = skipped && test "$IOS_RUNTIME" = skipped; }
+          test "$PROBE" = success || { test "$IOS_RUNTIME" = skipped && test "$PROBE" = skipped; }
+          test "$AOT" = success || { test "$IOS_RUNTIME" = skipped && test "$AOT" = skipped; }
+ ios-report/full-runtime-platform.txt
+          cp aot-probe/probe.elf "$app/probe.elf"
+          python3 - <<'PY'
+          import plistlib
+          from pathlib import Path
+          info=dict(CFBundleDevelopmentRegion='en',CFBundleDisplayName='F1 Runtime Smoke',
+              CFBundleExecutable='F106Runtime',CFBundleIdentifier='com.f106ios.runtimesmoke',
+              CFBundleInfoDictionaryVersion='6.0',CFBundleName='F106Runtime',CFBundlePackageType='APPL',
+              CFBundleShortVersionString='0.25.0',CFBundleVersion='1',MinimumOSVersion='16.0',
+              CFBundleSupportedPlatforms=['iPhoneOS'],LSRequiresIPhoneOS=True,UIDeviceFamily=[1,2],
+              UIFileSharingEnabled=True,LSSupportsOpeningDocumentsInPlace=True,UILaunchScreen={},
+              UIApplicationSceneManifest=dict(UIApplicationSupportsMultipleScenes=False,
+                  UISceneConfigurations={'UIWindowSceneSessionRoleApplication':[dict(UISceneConfigurationName='Default',UISceneDelegateClassName='SmokeScene')]}))
+          Path('runtime-smoke/Payload/F106Runtime.app/Info.plist').write_bytes(plistlib.dumps(info))
+          PY
+          plutil -lint "$app/Info.plist"
+          (cd runtime-smoke && zip -q -r ../F1-06-iOS-v0.25.0-RuntimeSmoke-unsigned.ipa Payload)
+          unzip -t F1-06-iOS-v0.25.0-RuntimeSmoke-unsigned.ipa
+      - name: Upload full runtime smoke IPA
+        if: ${{ steps.fulllink.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: F1-06-iOS-v0.25.0-RuntimeSmoke-unsigned
+          path: F1-06-iOS-v0.25.0-RuntimeSmoke-unsigned.ipa
           if-no-files-found: error
       - name: Summarize component results
         if: always()
@@ -2093,7 +2341,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: F1-06-iOS-v0.24.0-components
+          name: F1-06-iOS-v0.25.0-components
           path: ios-report/
           if-no-files-found: warn
       - name: Enforce component results
