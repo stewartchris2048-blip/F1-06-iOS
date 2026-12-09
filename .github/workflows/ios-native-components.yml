@@ -1,4 +1,4 @@
-name: F1-06-iOS v0.25.0 - Full runtime integration experiment
+name: F1-06-iOS v0.25.1 - Full runtime integration experiment
 on:
   workflow_dispatch:
     inputs:
@@ -1550,7 +1550,7 @@ jobs:
                   return op==9 || (op>=10 && op<=15);
               };
               NSMutableString *details=[NSMutableString string];
-              NSMutableString *analysis=[NSMutableString stringWithFormat:@"F1-06 ELF analysis v0.25.0\nSHA-256: %@\nEntry: 0x%08x\n",sha,entry];
+              NSMutableString *analysis=[NSMutableString stringWithFormat:@"F1-06 ELF analysis v0.25.1\nSHA-256: %@\nEntry: 0x%08x\n",sha,entry];
               for(unsigned i=0;i<count;++i) {
                   size_t p=size_t(i)*phsize;
                   if(u32(ph,p)!=1 || !(u32(ph,p+24)&1)) continue;
@@ -1793,7 +1793,7 @@ jobs:
               title.numberOfLines = 0;
               [stack addArrangedSubview:title];
               UILabel *sub = [[UILabel alloc] init];
-              sub.text = @"v0.25.0  •  AOT / RUNTIME BASELINE";
+              sub.text = @"v0.25.1  •  AOT / RUNTIME BASELINE";
               sub.textColor = UIColor.systemTealColor;
               sub.font = [UIFont monospacedSystemFontOfSize:13 weight:UIFontWeightSemibold];
               sub.numberOfLines = 0;
@@ -2019,7 +2019,7 @@ jobs:
           info = dict(CFBundleDevelopmentRegion='en', CFBundleDisplayName='F1-06 Probe',
               CFBundleExecutable='F106Probe', CFBundleIdentifier='com.f106ios.runtimeprobe',
               CFBundleInfoDictionaryVersion='6.0', CFBundleName='F106Probe', CFBundlePackageType='APPL',
-              CFBundleShortVersionString='0.25.0', CFBundleVersion='22', MinimumOSVersion='16.0',
+              CFBundleShortVersionString='0.25.1', CFBundleVersion='23', MinimumOSVersion='16.0',
               CFBundleSupportedPlatforms=['iPhoneOS'], LSRequiresIPhoneOS=True, UIDeviceFamily=[1,2],
               UIFileSharingEnabled=True, LSSupportsOpeningDocumentsInPlace=True,
               UILaunchScreen={}, UISupportedInterfaceOrientations=['UIInterfaceOrientationPortrait','UIInterfaceOrientationLandscapeLeft','UIInterfaceOrientationLandscapeRight'],
@@ -2038,14 +2038,14 @@ jobs:
           grep -F 'GSMem::ReadCT32' ios-report/probe-symbols.txt
           grep -F 'probe_return_42_0x100000' ios-report/probe-symbols.txt
           grep -F 'RunSyntheticAot' ios-report/probe-symbols.txt
-          (cd probe-build && zip -q -r ../F1-06-iOS-v0.25.0-Probe-unsigned.ipa Payload)
-          unzip -t F1-06-iOS-v0.25.0-Probe-unsigned.ipa
+          (cd probe-build && zip -q -r ../F1-06-iOS-v0.25.1-Probe-unsigned.ipa Payload)
+          unzip -t F1-06-iOS-v0.25.1-Probe-unsigned.ipa
       - name: Upload unsigned native probe IPA
         if: ${{ steps.probe.outcome == 'success' }}
         uses: actions/upload-artifact@v4
         with:
-          name: F1-06-iOS-v0.25.0-Probe-unsigned
-          path: F1-06-iOS-v0.25.0-Probe-unsigned.ipa
+          name: F1-06-iOS-v0.25.1-Probe-unsigned
+          path: F1-06-iOS-v0.25.1-Probe-unsigned.ipa
           if-no-files-found: error
       - name: Link full runtime with explicit headless iOS host adapter
         id: fulllink
@@ -2109,7 +2109,7 @@ jobs:
           #include <stdexcept>
           static NSString *RunRuntimeSmoke(){
               std::ostringstream report;
-              report<<"v0.25.0 full runtime integration smoke\nHeadless host: no display, audio or input.\n";
+              report<<"v0.25.1 full runtime integration smoke\nHeadless host: no display, audio or input.\n";
               try {
                   auto rt=std::make_unique<PS2Runtime>();
                   report<<"PASS runtime construction\n";
@@ -2203,7 +2203,32 @@ jobs:
             -Wl,-map,ios-report/full-runtime-link-map.txt -o "$app/F106Runtime" 2>&1 | tee ios-report/full-runtime-link.log
           xcrun lipo "$app/F106Runtime" -verify_arch arm64
           xcrun vtool -show-build "$app/F106Runtime" | tee ios-report/full-runtime-platform.txt
-          grep -E 'platform IOS
+          grep -E 'platform IOS$' ios-report/full-runtime-platform.txt
+          cp aot-probe/probe.elf "$app/probe.elf"
+          python3 - <<'PY'
+          import plistlib
+          from pathlib import Path
+          info=dict(CFBundleDevelopmentRegion='en',CFBundleDisplayName='F1 Runtime Smoke',
+              CFBundleExecutable='F106Runtime',CFBundleIdentifier='com.f106ios.runtimesmoke',
+              CFBundleInfoDictionaryVersion='6.0',CFBundleName='F106Runtime',CFBundlePackageType='APPL',
+              CFBundleShortVersionString='0.25.1',CFBundleVersion='1',MinimumOSVersion='16.0',
+              CFBundleSupportedPlatforms=['iPhoneOS'],LSRequiresIPhoneOS=True,UIDeviceFamily=[1,2],
+              UIFileSharingEnabled=True,LSSupportsOpeningDocumentsInPlace=True,UILaunchScreen={},
+              UIApplicationSceneManifest=dict(UIApplicationSupportsMultipleScenes=False,
+                  UISceneConfigurations={'UIWindowSceneSessionRoleApplication':[dict(UISceneConfigurationName='Default',UISceneDelegateClassName='SmokeScene')]}))
+          Path('runtime-smoke/Payload/F106Runtime.app/Info.plist').write_bytes(plistlib.dumps(info))
+          PY
+          plutil -lint "$app/Info.plist"
+          (cd runtime-smoke && zip -q -r ../F1-06-iOS-v0.25.1-RuntimeSmoke-unsigned.ipa Payload)
+          unzip -t F1-06-iOS-v0.25.1-RuntimeSmoke-unsigned.ipa
+      - name: Upload full runtime smoke IPA
+        if: ${{ steps.fulllink.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: F1-06-iOS-v0.25.1-RuntimeSmoke-unsigned
+          path: F1-06-iOS-v0.25.1-RuntimeSmoke-unsigned.ipa
+          if-no-files-found: error
+      - name: Summarize component results
         if: always()
         env:
           IOP: ${{ steps.iop.outcome }}
@@ -2251,97 +2276,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: F1-06-iOS-v0.25.0-components
-          path: ios-report/
-          if-no-files-found: warn
-      - name: Enforce component results
-        if: always()
-        env:
-          IOP: ${{ steps.iop.outcome }}
-          RECOMP: ${{ steps.recompiler.outcome }}
-          RUNTIME: ${{ steps.runtime.outcome }}
-          IOS_RUNTIME: ${{ steps.iosruntime.outcome }}
-          PROBE: ${{ steps.probe.outcome }}
-          AOT: ${{ steps.aot.outcome }}
-        run: |
-          test "$IOP" = success
-          test "$RECOMP" = success
-          test "$RUNTIME" = success || test "$RUNTIME" = skipped
-          test "$IOS_RUNTIME" = success || { test "$RUNTIME" = skipped && test "$IOS_RUNTIME" = skipped; }
-          test "$PROBE" = success || { test "$IOS_RUNTIME" = skipped && test "$PROBE" = skipped; }
-          test "$AOT" = success || { test "$IOS_RUNTIME" = skipped && test "$AOT" = skipped; }
- ios-report/full-runtime-platform.txt
-          cp aot-probe/probe.elf "$app/probe.elf"
-          python3 - <<'PY'
-          import plistlib
-          from pathlib import Path
-          info=dict(CFBundleDevelopmentRegion='en',CFBundleDisplayName='F1 Runtime Smoke',
-              CFBundleExecutable='F106Runtime',CFBundleIdentifier='com.f106ios.runtimesmoke',
-              CFBundleInfoDictionaryVersion='6.0',CFBundleName='F106Runtime',CFBundlePackageType='APPL',
-              CFBundleShortVersionString='0.25.0',CFBundleVersion='1',MinimumOSVersion='16.0',
-              CFBundleSupportedPlatforms=['iPhoneOS'],LSRequiresIPhoneOS=True,UIDeviceFamily=[1,2],
-              UIFileSharingEnabled=True,LSSupportsOpeningDocumentsInPlace=True,UILaunchScreen={},
-              UIApplicationSceneManifest=dict(UIApplicationSupportsMultipleScenes=False,
-                  UISceneConfigurations={'UIWindowSceneSessionRoleApplication':[dict(UISceneConfigurationName='Default',UISceneDelegateClassName='SmokeScene')]}))
-          Path('runtime-smoke/Payload/F106Runtime.app/Info.plist').write_bytes(plistlib.dumps(info))
-          PY
-          plutil -lint "$app/Info.plist"
-          (cd runtime-smoke && zip -q -r ../F1-06-iOS-v0.25.0-RuntimeSmoke-unsigned.ipa Payload)
-          unzip -t F1-06-iOS-v0.25.0-RuntimeSmoke-unsigned.ipa
-      - name: Upload full runtime smoke IPA
-        if: ${{ steps.fulllink.outcome == 'success' }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: F1-06-iOS-v0.25.0-RuntimeSmoke-unsigned
-          path: F1-06-iOS-v0.25.0-RuntimeSmoke-unsigned.ipa
-          if-no-files-found: error
-      - name: Summarize component results
-        if: always()
-        env:
-          IOP: ${{ steps.iop.outcome }}
-          RECOMP: ${{ steps.recompiler.outcome }}
-          RUNTIME: ${{ steps.runtime.outcome }}
-          IOS_RUNTIME: ${{ steps.iosruntime.outcome }}
-          PROBE: ${{ steps.probe.outcome }}
-          AOT: ${{ steps.aot.outcome }}
-        run: |
-          mkdir -p ios-report
-          {
-            echo "iPhone IOP static library: $IOP"
-            echo "Host static recompiler: $RECOMP"
-            echo "macOS ARM64 core runtime: $RUNTIME"
-            echo "iPhone SDK runtime archive (compile only): $IOS_RUNTIME"
-            echo "Unsigned component probe IPA: $PROBE"
-            echo "Synthetic ELF static recompilation / iOS object compilation: $AOT"
-            echo "Synthetic function linked into probe when IPA succeeds; on-device execution requires user test."
-            echo "No commercial game ELF, generated game code, full runtime link or gameplay tested."
-          } | tee ios-report/result.txt | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: Audit existing runtime kernel integration surface
-        if: always()
-        run: |
-          mkdir -p ios-report
-          root=third_party/PS2Recomp/ps2xRuntime
-          {
-            echo "Pinned upstream kernel and scheduler entry points (not linked to probe yet)"
-            grep -nE 'void CreateSema|void WaitSema|void CreateEventFlag' "$root/src/lib/Kernel/Syscalls/Sync.cpp" || true
-            grep -nE 'PS2Memory::(advanceEeTimers|readIORegister|writeIORegister|processPendingTransfers)' "$root/src/lib/ps2_memory.cpp" || true
-            grep -nE 'void SetupThread|void SetupHeap|setupCurrentThread|bindMainContextForSyscall|configureGuestHeap' "$root/src/lib/Kernel/Syscalls/System.cpp" || true
-            grep -nE 'handleSyscall|initializeEeKernelState|eeScheduler|configureGuestHeap|loadELF|bool initialize' "$root/include/ps2_runtime.h" || true
-            if test -f build-ios-runtime/ps2xRuntime/libps2_runtime.a; then
-              xcrun nm -C build-ios-runtime/ps2xRuntime/libps2_runtime.a | grep -E 'SetupThread|SetupHeap|CreateSema|SetSyscall|PS2Runtime::handleSyscall|PS2Runtime::initializeEeKernelState|PS2Runtime::setEeSyscallOverride' || true
-              xcrun nm -u build-ios-runtime/ps2xRuntime/libps2_runtime.a > ios-report/runtime-undefined-symbols.txt || true
-            fi
-          } > ios-report/kernel-integration.txt
-      - name: Compiler cache statistics
-        if: always()
-        run: |
-          mkdir -p ios-report
-          ccache --show-stats | tee ios-report/ccache.txt | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: Upload component reports
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: F1-06-iOS-v0.25.0-components
+          name: F1-06-iOS-v0.25.1-components
           path: ios-report/
           if-no-files-found: warn
       - name: Enforce component results
